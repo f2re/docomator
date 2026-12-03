@@ -241,20 +241,11 @@ function structureSelectedDefinition(propertyKey = document.querySelector("#docu
   );
 }
 
-function structureStableToken(value) {
-  let hash = 2166136261;
-  for (let index = 0; index < String(value).length; index += 1) {
-    hash ^= String(value).charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0");
-}
-
-function structureEffectiveDefinition(definition, element) {
+function structureEffectiveDefinition(definition) {
   if (definition?.systemSource !== "display-name") return definition;
   return {
     ...definition,
-    key: `subject.name_${structureStableToken(element.id)}.display_name`
+    key: "subject.display_name"
   };
 }
 
@@ -350,6 +341,69 @@ function structureNamePatternError(pattern) {
   return "";
 }
 
+const structureNameCases = {
+  nominative: "Именительный · кто?",
+  genitive: "Родительный · кого?",
+  dative: "Дательный · кому?",
+  accusative: "Винительный · кого?",
+  instrumental: "Творительный · кем?",
+  prepositional: "Предложный · о ком?"
+};
+
+function structureNameInflectionControls(settings = {}, prefix = "") {
+  const id = (suffix) => prefix ? ` id="${structureEscape(prefix + suffix)}"` : "";
+  const grammaticalCase = settings.grammaticalCase || "nominative";
+  const gender = settings.gender || "auto";
+  const familyNameRule = settings.familyNameRule || "auto";
+  const options = (values, selected) => Object.entries(values).map(([value, label]) =>
+    `<option value="${value}"${value === selected ? " selected" : ""}>${label}</option>`
+  ).join("");
+  return `<label class="structure-name-case"><span>Падеж ФИО</span><select data-person-name-case${id("Case")}>${options(structureNameCases, grammaticalCase)}</select></label>
+    <details class="structure-name-exceptions"><summary>Уточнить склонение</summary>
+      <label><span>Пол</span><select data-person-name-gender${id("Gender")}>${options({ auto: "Определить по ФИО", male: "Мужской", female: "Женский" }, gender)}</select></label>
+      <label><span>Правило для фамилии</span><select data-person-name-family-rule${id("FamilyRule")}>${options({ auto: "Определить автоматически", indeclinable: "Не склонять фамилию", adjective: "Как русскую фамилию · Пушкиным", noun: "Как существительное · Дарвином" }, familyNameRule)}</select></label>
+      <small>Для неоднозначного имени выберите подтверждённый вариант. Исходное ФИО в карточке сохраняется.</small>
+    </details>`;
+}
+
+function structureNameInflectionSettings(scope, preserveVersion = false) {
+  const grammaticalCase = scope.querySelector("[data-person-name-case]")?.value || "nominative";
+  const gender = scope.querySelector("[data-person-name-gender]")?.value || "auto";
+  const familyNameRule = scope.querySelector("[data-person-name-family-rule]")?.value || "auto";
+  if (!preserveVersion && grammaticalCase === "nominative" && gender === "auto" && familyNameRule === "auto") return {};
+  return { grammaticalCase, gender, familyNameRule };
+}
+
+// This is a labelled example, not a second implementation of name morphology.
+// Actual names are resolved and validated by the deterministic server formatter.
+function structureNameExample(pattern, sourceOrder, settings = {}) {
+  const female = settings.gender === "female";
+  const examples = female ? {
+    nominative: ["Иванова", "Анна", "Ивановна"], genitive: ["Ивановой", "Анны", "Ивановны"],
+    dative: ["Ивановой", "Анне", "Ивановне"], accusative: ["Иванову", "Анну", "Ивановну"],
+    instrumental: ["Ивановой", "Анной", "Ивановной"], prepositional: ["Ивановой", "Анне", "Ивановне"]
+  } : {
+    nominative: ["Иванов", "Иван", "Иванович"], genitive: ["Иванова", "Ивана", "Ивановича"],
+    dative: ["Иванову", "Ивану", "Ивановичу"], accusative: ["Иванова", "Ивана", "Ивановича"],
+    instrumental: ["Ивановым", "Иваном", "Ивановичем"], prepositional: ["Иванове", "Иване", "Ивановиче"]
+  };
+  const parts = [...(examples[settings.grammaticalCase] || examples.nominative)];
+  if (settings.familyNameRule === "indeclinable") parts[0] = examples.nominative[0];
+  if (!female && settings.familyNameRule === "noun" && settings.grammaticalCase === "instrumental") parts[0] = "Ивановом";
+  const hasPatronymic = !["family-given", "given-family"].includes(sourceOrder);
+  const [family, given, patronymic] = examples.nominative;
+  const source = sourceOrder === "given-patronymic-family" ? `${given} ${patronymic} ${family}`
+    : sourceOrder === "given-family" ? `${given} ${family}`
+      : hasPatronymic ? `${family} ${given} ${patronymic}` : `${family} ${given}`;
+  const values = { Фамилия: parts[0], Имя: parts[1], Отчество: hasPatronymic ? parts[2] : "", Ф: family[0], И: given[0], О: hasPatronymic ? patronymic[0] : "" };
+  const result = pattern.replace(/\{([^{}]+)\}/gu, (_match, token) => values[token] || "")
+    .replace(/\s+/gu, " ").replace(/\s+([,.;:])/gu, "$1")
+    .replace(/([,.;:])(?:\s*\1)+/gu, "$1").replace(/\s+[,.;:]+$/gu, "").trim();
+  const note = settings.grammaticalCase && settings.grammaticalCase !== "nominative"
+    ? " Проверьте форму в пробном документе." : "";
+  return { source, result, note };
+}
+
 function structureSelectedPersonName(form = document) {
   const presentation = form.querySelector("#documentFieldTextPresentation")?.value || "identity";
   if (presentation === "identity") return null;
@@ -363,7 +417,8 @@ function structureSelectedPersonName(form = document) {
     sourceOrder:
       form.querySelector("#documentFieldNameSourceOrder")?.value ||
       "family-given-patronymic",
-    pattern
+    pattern,
+    ...structureNameInflectionSettings(form)
   };
 }
 
@@ -392,31 +447,9 @@ function structureNamePreview() {
   const sourceOrder =
     document.querySelector("#documentFieldNameSourceOrder")?.value ||
     "family-given-patronymic";
-  const source =
-    sourceOrder === "given-patronymic-family"
-      ? "Иван Иванович Иванов"
-      : sourceOrder === "given-family"
-        ? "Иван Иванов"
-        : sourceOrder === "family-given"
-          ? "Иванов Иван"
-          : "Иванов Иван Иванович";
-  const values = {
-    Фамилия: "Иванов",
-    Имя: "Иван",
-    Отчество: sourceOrder === "family-given" || sourceOrder === "given-family" ? "" : "Иванович",
-    Ф: "И",
-    И: "И",
-    О: sourceOrder === "family-given" || sourceOrder === "given-family" ? "" : "И"
-  };
-  const result = pattern
-    .replace(/\{([^{}]+)\}/gu, (_match, token) => values[token] || "")
-    .replace(/\s+/gu, " ")
-    .replace(/\s+([,.;:])/gu, "$1")
-    .replace(/([,.;:])(?:\s*\1)+/gu, "$1")
-    .replace(/\s+[,.;:]+$/gu, "")
-    .trim();
+  const { source, result, note } = structureNameExample(pattern, sourceOrder, structureNameInflectionSettings(options));
   preview.className = "structure-name-preview";
-  preview.textContent = `Пример: «${source}» → «${result}».`;
+  preview.textContent = `Пример: «${source}» → «${result}».${note}`;
   updateStructureFieldReadiness();
 }
 
@@ -478,6 +511,7 @@ function renderStructureFormatterFields() {
           <small>Варианты ФИО применяйте к полю, где хранится полное имя сотрудника.</small>
         </label>
         <div id="documentFieldNameOptions" class="structure-name-options" hidden>
+          ${structureNameInflectionControls({}, "documentFieldName")}
           <label>
             <span>Как ФИО записано в карточке?</span>
             <select id="documentFieldNameSourceOrder">
@@ -505,6 +539,8 @@ function renderStructureFormatterFields() {
     container
       .querySelector("#documentFieldNamePattern")
       ?.addEventListener("input", structureNamePreview);
+    container.querySelectorAll("[data-person-name-case], [data-person-name-gender], [data-person-name-family-rule]")
+      .forEach((control) => control.addEventListener("change", structureNamePreview));
     structureNamePreview();
     return;
   }
@@ -1094,7 +1130,7 @@ async function saveSelectedField(event) {
     }
     if (!definition) throw { message: "Выбранное поле сотрудника не найдено." };
     if (!current()) return;
-    definition = structureEffectiveDefinition(definition, element);
+    definition = structureEffectiveDefinition(definition);
     const decimalPlacesValue =
       form.querySelector("#documentFieldDecimalPlaces")?.value ?? "";
     const timeZone =

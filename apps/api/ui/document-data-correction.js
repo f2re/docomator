@@ -1,6 +1,14 @@
 let generationPropertyDefinitions = [];
 let generationCorrectionRenderToken = 0;
 let generationCorrectionBusy = false;
+let generationCorrectionOperation = null;
+
+function generationInvalidateCorrections() {
+  generationCorrectionRenderToken += 1;
+  generationPropertyDefinitions = [];
+  generationCorrectionOperation = null;
+  generationCorrectionBusy = false;
+}
 
 function generationPropertyCandidates(fieldKey) {
   const normalized = String(fieldKey || "").trim().toLowerCase();
@@ -123,32 +131,44 @@ function ensureGenerationPropertyDefinition(fieldKey, label) {
 }
 
 function generationCorrectionRows(preflight) {
-  const rows = [];
+  const rows = new Map();
   for (const member of preflight.members.filter((candidate) => !candidate.ready)) {
-    for (const missingField of member.missingRequired) {
+    for (const missingField of [...member.missingRequired, ...(member.invalidValues || [])]) {
       const templateField = generationTemplateField(
         missingField.key,
         preflight.activeReleaseId
       );
-      rows.push({
+      // Several placements can read the same card value. Repair that value
+      // once, while preserving each placement's own formatter in the template.
+      const sourceKey = generationPropertyDefinition(missingField.key)?.key || missingField.key;
+      const identity = JSON.stringify([member.entityId, sourceKey]);
+      const existing = rows.get(identity);
+      if (existing) {
+        if (existing.rawValue === undefined && missingField.rawValue !== undefined) existing.rawValue = missingField.rawValue;
+        continue;
+      }
+      rows.set(identity, {
         entityId: member.entityId,
         memberName: member.displayName,
         position: member.position,
-        fieldKey: missingField.key,
+        fieldKey: sourceKey,
         fieldLabel: missingField.label,
-        valueType: templateField?.valueType || "string"
+        valueType: templateField?.valueType || "string",
+        rawValue: missingField.rawValue
       });
     }
   }
-  return rows;
+  return [...rows.values()];
 }
 
 async function appendGenerationCorrectionEditor(preflight, token) {
   const holder = document.querySelector("#documentGenerationStatus");
-  if (!holder || preflight.missingValueCount === 0) return;
+  if (!holder || (preflight.missingValueCount === 0 && !(preflight.invalidValueCount > 0))) return;
+  const context = globalThis.docomatorCaptureSpaceContext();
+  const current = () => context.isCurrent() && token === generationCorrectionRenderToken && holder.isConnected;
   try {
     await loadGenerationPropertyDefinitions();
-    if (token !== generationCorrectionRenderToken) return;
+    if (!current()) return;
     const rows = generationCorrectionRows(preflight);
     const correctableRows = rows.filter((row) => generationPropertyDefinition(row.fieldKey));
     const unlinkedRows = rows.filter((row) => !generationPropertyDefinition(row.fieldKey));
@@ -156,7 +176,7 @@ async function appendGenerationCorrectionEditor(preflight, token) {
     section.className = "generation-correction";
     section.innerHTML = `
       <div class="generation-history-heading">
-        <div><p class="eyebrow">Быстрое исправление</p><h3>Заполнить недостающие значения здесь</h3></div>
+        <div><p class="eyebrow">Быстрое исправление</p><h3>${preflight.invalidValueCount > 0 ? "Исправить отмеченные значения здесь" : "Заполнить недостающие значения здесь"}</h3></div>
         <div class="generation-correction-actions">
           ${correctableRows.length > 0 ? '<button class="secondary-button" id="generationCorrectionLlmFill" type="button">Заполнить через ИИ</button>' : ""}
           ${correctableRows.length > 0 ? '<button class="primary-button" id="generationCorrectionSave" type="button">Сохранить заполненные</button>' : ""}
@@ -164,7 +184,7 @@ async function appendGenerationCorrectionEditor(preflight, token) {
       </div>
       <div id="generationCorrectionLlmNotice" hidden></div>
       <p class="generation-correction-description">Значения сохраняются в карточке сотрудника и будут доступны для следующих документов.</p>
-      ${unlinkedRows.length > 0 ? `<div class="generation-state is-warning"><div><strong>Некоторые поля шаблона нужно связать заново</strong><p>Откройте «Шаблоны» и выберите понятное поле карточки для: ${generationEscape([...new Set(unlinkedRows.map((row) => row.fieldLabel))].join(", "))}.</p><button class="secondary-button" type="button" data-view-target="templates">Открыть шаблоны</button></div></div>` : ""}
+      ${unlinkedRows.length > 0 ? `<div class="generation-state is-warning"><div><strong>Проверьте настройки полей шаблона</strong><p>Откройте «Шаблоны» и проверьте источник и формат полей: ${generationEscape([...new Set(unlinkedRows.map((row) => row.fieldLabel))].join(", "))}.</p><button class="secondary-button" type="button" data-view-target="templates">Открыть шаблоны</button></div></div>` : ""}
       <div class="generation-correction-list">
         ${correctableRows
           .slice(0, 100)
@@ -187,6 +207,11 @@ async function appendGenerationCorrectionEditor(preflight, token) {
         ${correctableRows.length > 100 ? `<div class="generation-history-empty">Показаны первые 100 пропусков из ${correctableRows.length}. Сохраните их и повторите проверку, чтобы перейти к следующим.</div>` : ""}
       </div>`;
     holder.append(section);
+    section.querySelectorAll("[data-correction-row]").forEach((node, index) => {
+      const control = node.querySelector("[data-correction-value]");
+      const raw = correctableRows[index]?.rawValue;
+      if (control && raw !== undefined && raw !== null) control.value = String(raw);
+    });
     section
       .querySelector("#generationCorrectionSave")
       ?.addEventListener("click", saveGenerationCorrections);
@@ -194,7 +219,7 @@ async function appendGenerationCorrectionEditor(preflight, token) {
       .querySelector("#generationCorrectionLlmFill")
       ?.addEventListener("click", () => void fillGenerationCorrectionsWithLlm(preflight));
   } catch (error) {
-    if (token !== generationCorrectionRenderToken) return;
+    if (!current()) return;
     holder.insertAdjacentHTML(
       "beforeend",
       `<div class="generation-state is-error"><span aria-hidden="true">⚠️</span><div><strong>Форму исправления подготовить не удалось</strong><p>${generationEscape(error?.message || "Повторите проверку.")}</p></div></div>`
@@ -205,6 +230,9 @@ async function appendGenerationCorrectionEditor(preflight, token) {
 async function fillGenerationCorrectionsWithLlm(preflight) {
   const button = document.querySelector("#generationCorrectionLlmFill");
   const noticeEl = document.querySelector("#generationCorrectionLlmNotice");
+  const context = globalThis.docomatorCaptureSpaceContext();
+  const token = generationCorrectionRenderToken;
+  const current = () => context.isCurrent() && token === generationCorrectionRenderToken && button?.isConnected;
   if (button) button.disabled = true;
   try {
     const spaceId = String(globalThis.docomatorCurrentSpaceId || "").trim();
@@ -244,6 +272,7 @@ async function fillGenerationCorrectionsWithLlm(preflight) {
         })
       }
     );
+    if (!current()) return;
 
     const filledValues = body?.data?.filledValues || {};
     const details = body?.data?.details || [];
@@ -275,20 +304,20 @@ async function fillGenerationCorrectionsWithLlm(preflight) {
       }
     }
   } catch (error) {
-    if (noticeEl) {
+    if (current() && noticeEl) {
       noticeEl.hidden = false;
       noticeEl.className = "generation-state is-warning";
       noticeEl.innerHTML = `<div><strong>Сервер ИИ недоступен</strong><p>${generationEscape(error?.message || "Заполните недостающие значения вручную.")}</p></div>`;
     }
   } finally {
-    if (button) button.disabled = false;
+    if (current() && button) button.disabled = false;
   }
 }
 
-async function saveGenerationCorrectionRow(row) {
+async function saveGenerationCorrectionRow(row, operation) {
   const control = row.querySelector("[data-correction-value]");
   const result = row.querySelector("[data-correction-result]");
-  if (!control || !result) return { saved: false, skipped: true };
+  if (!operation.current() || !row.isConnected || !control || !result || control.disabled) return { saved: false, skipped: true };
   if (String(control.value).trim() === "") return { saved: false, skipped: true };
   const fieldKey = row.dataset.fieldKey || "";
   const fieldLabel = row.dataset.fieldLabel || fieldKey;
@@ -298,28 +327,31 @@ async function saveGenerationCorrectionRow(row) {
   try {
     const definition = ensureGenerationPropertyDefinition(fieldKey, fieldLabel);
     const value = generationCorrectionValue(control, definition.valueType, fieldLabel);
-    const spaceId = String(globalThis.docomatorCurrentSpaceId || "").trim();
-    if (!spaceId) throw new Error("Сначала выберите раздел данных.");
+    control.disabled = true;
     await generationFetchJson(
-      `/api/v1/spaces/${encodeURIComponent(spaceId)}/entities/${encodeURIComponent(entityId)}/properties/${encodeURIComponent(definition.key)}`,
+      operation.context.endpoint(`/entities/${encodeURIComponent(entityId)}/properties/${encodeURIComponent(definition.key)}`),
       {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           value,
           sourceType: "manual_document_preflight",
-          sourceId: generationPreparedRun?.snapshotId || "document-preflight",
+          sourceId: operation.prepared?.snapshotId || "document-preflight",
           confidence: 1
         })
       }
     );
+    if (!operation.current() || !row.isConnected) return { saved: true, skipped: false };
     result.className = "generation-correction-result is-success";
     result.textContent = "Сохранено";
     control.disabled = true;
     return { saved: true, skipped: false };
   } catch (error) {
-    result.className = "generation-correction-result is-error";
-    result.textContent = error?.message || "Не сохранено";
+    if (operation.current() && row.isConnected) {
+      control.disabled = false;
+      result.className = "generation-correction-result is-error";
+      result.textContent = `${error?.message || "Не сохранено"} Введённое значение сохранено в форме; повторите сохранение.`;
+    }
     return { saved: false, skipped: false };
   }
 }
@@ -329,28 +361,48 @@ async function saveGenerationCorrections() {
   const button = document.querySelector("#generationCorrectionSave");
   const rows = [...document.querySelectorAll("[data-correction-row]")];
   if (!button || rows.length === 0) return;
+  const context = globalThis.docomatorCaptureSpaceContext();
+  if (!context.spaceId) return;
+  const operation = { context, prepared: generationPreparedRun, token: generationCorrectionRenderToken };
+  operation.current = () => generationCorrectionOperation === operation && context.isCurrent() &&
+    generationPreparedRun === operation.prepared && generationCorrectionRenderToken === operation.token && button.isConnected;
+  generationCorrectionOperation = operation;
   generationCorrectionBusy = true;
   button.disabled = true;
   button.textContent = "Сохраняем значения…";
   let saved = 0;
   let attempted = 0;
-  for (const row of rows) {
-    const result = await saveGenerationCorrectionRow(row);
-    if (!result.skipped) attempted += 1;
-    if (result.saved) saved += 1;
-  }
-  generationCorrectionBusy = false;
-  button.disabled = false;
-  button.textContent = "Сохранить заполненные";
-  if (attempted === 0) {
-    const description = document.querySelector(".generation-correction-description");
-    if (description) {
-      description.textContent = "Введите хотя бы одно значение, затем сохраните заполненные строки.";
+  let failed = 0;
+  try {
+    for (const row of rows) {
+      if (!operation.current()) return;
+      const result = await saveGenerationCorrectionRow(row, operation);
+      if (!result.skipped) attempted += 1;
+      if (result.saved) saved += 1;
+      else if (!result.skipped) failed += 1;
     }
-    return;
-  }
-  if (saved > 0) {
-    await refreshPreparedGenerationPreflight();
+    if (!operation.current()) return;
+    const description = document.querySelector(".generation-correction-description");
+    if (attempted === 0) {
+      if (description) description.textContent = "Введите хотя бы одно значение, затем сохраните заполненные строки.";
+      return;
+    }
+    if (failed > 0) {
+      if (description) description.textContent = saved > 0
+        ? `Сохранено значений: ${saved}. Остальные введённые значения и ошибки сохранены в форме. Повторите сохранение; подтверждённые строки повторно не отправляются.`
+        : "Значения не удалось сохранить. Введённые данные и ошибки сохранены в форме; исправьте отмеченные строки или повторите сохранение.";
+      return;
+    }
+    if (saved > 0) await refreshPreparedGenerationPreflight();
+  } finally {
+    if (generationCorrectionOperation === operation) {
+      generationCorrectionOperation = null;
+      generationCorrectionBusy = false;
+      if (button.isConnected) {
+        button.disabled = false;
+        button.textContent = "Сохранить заполненные";
+      }
+    }
   }
 }
 

@@ -53,6 +53,7 @@
     link.id = visualStylesheetId;
     link.rel = "stylesheet";
     link.href = `/api/v1/spaces/${encodeURIComponent(spaceId)}/template-drafts/${encodeURIComponent(draftId)}/visual-layout.css?sourceSha256=${encodeURIComponent(report.sourceSha256)}`;
+    link.addEventListener("load", () => studioResizeCanvas(document.querySelector(".template-visual-editor")));
     link.addEventListener("error", () => {
       const current = document.querySelector("#documentStructureResult .structure-report");
       if (!current || current.querySelector("[data-visual-css-warning]")) return;
@@ -144,7 +145,7 @@
         return `<td class="structure-table-cell-stack template-visual-table-cell"${rowSpan > 1 ? ` rowspan="${rowSpan}"` : ""}${colSpan > 1 ? ` colspan="${colSpan}"` : ""}${cspVisualStyleAttribute(token)}>${paragraphs.sort((left, right) => left.index - right.index).map((element) => cspDocxTargetMarkup(element, paragraphMap.get(element.id), "is-table-paragraph structure-table-cell-element")).join("")}</td>`;
       }).join("")}</tr>`;
     }).join("");
-    return `<div class="template-visual-table-wrap"><table class="template-visual-table" aria-label="Таблица ${block.tableIndex + 1}">${colgroup}<tbody>${body}</tbody></table></div>`;
+    return `<div class="template-visual-table-wrap"><table class="template-visual-table" aria-label="Таблица ${block.tableIndex + 1}"${Number.isInteger(tableOrdinal) ? cspVisualStyleAttribute(`docx-t-${tableOrdinal}`) : ""}>${colgroup}<tbody>${body}</tbody></table></div>`;
   }
 
   function cspDocxBlocksMarkup(elements, part, paragraphMap, tableMap) {
@@ -185,8 +186,9 @@
       .map(([part, elements]) => cspDocxRegionMarkup(part, elements, paragraphMap, tableMap))
       .join("");
     const richReady = Boolean(layout?.docx);
-    result.innerHTML = `<article class="structure-report template-visual-editor template-visual-docx">${studioToolbar(report)}${visualWarnings(layout)}<div class="template-visual-workspace"><div class="template-visual-canvas" aria-label="Визуальное представление DOCX"><div class="template-visual-page"${cspVisualStyleAttribute("docx-page")}>${regionMarkup || '<p class="template-visual-empty-region">В документе нет доступного текста для разметки.</p>'}</div>${notesMarkup ? `<div class="template-visual-notes">${notesMarkup}</div>` : ""}</div><aside class="structure-selection template-visual-inspector" id="documentStructureSelection" hidden aria-live="polite"></aside></div><details class="template-visual-fallback"><summary>Список мест документа</summary><div class="template-visual-list">${visualFallbackList(report)}</div></details><details class="intake-technical"><summary>О представлении документа</summary><p>Оформление показано для ориентации. Исходный файл сохраняется; точный вид доступен в готовом DOCX или дополнительной пробной копии.</p><p>Прочитано абзацев: ${summary.paragraphs ?? 0}. ${richReady ? "Оформление прочитано из сохранённого DOCX." : "Показана структура без подробного оформления."}</p></details>${visualTechnical(report, operationId)}</article>`;
+    result.innerHTML = `<article class="structure-report template-visual-editor template-visual-docx">${studioToolbar(report)}${visualWarnings(layout)}<div class="template-visual-workspace"><div class="template-visual-canvas" aria-label="Визуальное представление DOCX"><div class="template-visual-page" data-studio-zoom-surface="100"${cspVisualStyleAttribute("docx-page")}>${regionMarkup || '<p class="template-visual-empty-region">В документе нет доступного текста для разметки.</p>'}</div>${notesMarkup ? `<div class="template-visual-notes">${notesMarkup}</div>` : ""}</div><aside class="structure-selection template-visual-inspector" id="documentStructureSelection" hidden aria-live="polite"></aside></div><details class="template-visual-fallback"><summary>Список мест документа</summary><div class="template-visual-list">${visualFallbackList(report)}</div></details><details class="intake-technical"><summary>О представлении документа</summary><p>Оформление показано для ориентации. Исходный файл сохраняется; точный вид доступен в готовом DOCX или дополнительной пробной копии.</p><p>Прочитано абзацев: ${summary.paragraphs ?? 0}. ${richReady ? "Оформление прочитано из сохранённого DOCX." : "Показана структура без подробного оформления."}</p></details>${visualTechnical(report, operationId)}</article>`;
     studioRefreshBindings();
+    studioObserveCanvas(result.querySelector(".template-visual-editor"));
     result.querySelectorAll(".template-visual-paragraph").forEach((target) => target.setAttribute("data-visual-docx", ""));
     if (result.dataset.visualInteractionsBound !== "true") {
       attachVisualInteractions(result);
@@ -241,7 +243,7 @@
       .map((column) => `<col${cspVisualStyleAttribute(`xlsx-s-${sheetIndex}-col-${column}`)} />`)
       .join("");
     const head = `<tr><th class="template-xlsx-corner" aria-hidden="true"></th>${columnNumbers.map((column) => `<th scope="col">${xlsxColumnLabel(column)}</th>`).join("")}</tr>`;
-    const body = rowNumbers.map((row) => `<tr${cspVisualStyleAttribute(`xlsx-s-${sheetIndex}-row-${row}`)}><th class="template-xlsx-row-number" scope="row">${row}</th>${columnNumbers.map((column) => {
+    const body = rowNumbers.map((row) => `<tr${cspVisualStyleAttribute(`xlsx-s-${sheetIndex}-row-${row}`)}><th class="template-xlsx-row-number" scope="row"><span>${row}</span></th>${columnNumbers.map((column) => {
       const key = `${row}:${column}`;
       if (mergeMap.covered.has(key)) return "";
       const cell = cellMap.get(key);
@@ -260,7 +262,7 @@
         : ' class="template-xlsx-cell"';
       return `<td${targetAttributes}${span}${cspVisualStyleAttribute(cell ? `xlsx-s-${sheetIndex}-r-${row}-c-${column}` : "")}><span class="template-visual-location" aria-hidden="true">${structureEscape(location)}</span><span class="template-xlsx-value">${structureEscape(cell?.displayValue || "")}</span>${formula}${imageMarkup}</td>`;
     }).join("")}</tr>`).join("");
-    return `<section class="template-xlsx-sheet${sheetIndex === 0 ? " is-active" : ""}" data-visual-sheet="${structureEscape(sheet.path)}"${sheetIndex === 0 ? "" : " hidden"}>${visualXlsxHeaderFooterMarkup(sheet.header, "header")}<div class="template-xlsx-grid-wrap"><table class="template-xlsx-grid"><colgroup><col class="template-xlsx-row-header-col" />${colgroup}</colgroup><thead>${head}</thead><tbody>${body}</tbody></table></div>${visualXlsxHeaderFooterMarkup(sheet.footer, "footer")}</section>`;
+    return `<section class="template-xlsx-sheet${sheetIndex === 0 ? " is-active" : ""}" data-visual-sheet="${structureEscape(sheet.path)}"${sheetIndex === 0 ? "" : " hidden"}>${visualXlsxHeaderFooterMarkup(sheet.header, "header")}<div class="template-xlsx-grid-wrap"><table class="template-xlsx-grid" data-studio-zoom-surface="100"><colgroup><col class="template-xlsx-row-header-col" />${colgroup}</colgroup><thead>${head}</thead><tbody>${body}</tbody></table></div>${visualXlsxHeaderFooterMarkup(sheet.footer, "footer")}</section>`;
   }
 
   renderVisualXlsxStructure = function renderVisualXlsxStructureCspSafe(report, layout, operationId) {
@@ -279,6 +281,7 @@
     const sheetMarkup = sheets.map(cspXlsxSheetMarkup).join("");
     result.innerHTML = `<article class="structure-report template-visual-editor template-visual-xlsx">${studioToolbar(report)}${visualWarnings(layout)}<div class="template-visual-workspace"><div class="template-visual-canvas template-xlsx-canvas" aria-label="Визуальное представление XLSX"><div class="template-xlsx-tabs" role="tablist" aria-label="Листы книги">${tabs}</div>${sheetMarkup || '<p class="template-visual-empty-region">В книге нет доступных ячеек.</p>'}</div><aside class="structure-selection template-visual-inspector" id="documentStructureSelection" hidden aria-live="polite"></aside></div><details class="template-visual-fallback"><summary>Список ячеек книги</summary><div class="template-visual-list">${visualFallbackList(report)}</div></details><details class="intake-technical"><summary>О представлении книги</summary><p>Формулы сохраняются и не заменяются полями. Листы и оформление прочитаны из XLSX; показано ячеек: ${summary.cells ?? 0}.</p></details>${visualTechnical(report, operationId)}</article>`;
     studioRefreshBindings();
+    studioObserveCanvas(result.querySelector(".template-visual-editor"));
     if (result.dataset.visualInteractionsBound !== "true") {
       attachVisualInteractions(result);
       result.dataset.visualInteractionsBound = "true";

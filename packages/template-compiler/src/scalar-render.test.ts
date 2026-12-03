@@ -23,6 +23,7 @@ import {
 } from "./ooxml-package.js";
 import { readScalarValue, renderScalarValue } from "./scalar-render.js";
 import { XLSX_METADATA_PART } from "./xlsx-metadata.js";
+import { PERSON_NAME_CASES } from "./person-name-declension.js";
 
 function docxFixture(): Buffer {
   return buildZipFixture(
@@ -198,6 +199,47 @@ async function compiledXlsx(formula = false) {
   });
   return { source, structure, element, fieldBinding, compiled };
 }
+
+test("DOCX and XLSX reverse-read every FIO case without changing source or other package parts", async () => {
+  const forms = ["Иванов Иван", "Иванова Ивана", "Иванову Ивану", "Иванова Ивана", "Ивановым Иваном", "Иванове Иване"];
+  for (const input of [await compiledDocx(), await compiledXlsx()]) {
+    const snapshot = Buffer.from(input.compiled.output);
+    const originalParts = await readOoxmlPackage(snapshot);
+    for (const [index, grammaticalCase] of PERSON_NAME_CASES.entries()) {
+      const formatter = {
+        version: 2, kind: "person-name.ru", sourceOrder: "family-given-patronymic",
+        pattern: "{Фамилия} {Имя}", grammaticalCase, gender: "auto", familyNameRule: "auto"
+      };
+      const rendered = await renderScalarValue({
+        compiled: input.compiled.output,
+        technicalBinding: input.compiled.technicalBinding,
+        fieldBinding: input.fieldBinding,
+        valueType: "string",
+        value: "Иванов Иван",
+        formatter
+      });
+      assert.equal(rendered.renderedValue, forms[index]);
+      assert.equal(rendered.readBackValue, forms[index]);
+      assert.equal(rendered.verification.matched, true);
+      const back = await readScalarValue({
+        document: rendered.output, technicalBinding: input.compiled.technicalBinding,
+        fieldBinding: input.fieldBinding, valueType: "string", formatter
+      });
+      assert.equal(back.value, forms[index]);
+      const outputParts = await readOoxmlPackage(rendered.output);
+      for (const part of originalParts) {
+        if (part.name !== rendered.modifiedPart) assert.deepEqual(packageEntry(outputParts, part.name).content, part.content, part.name);
+      }
+      assert.deepEqual(input.compiled.output, snapshot);
+    }
+    await assert.rejects(() => renderScalarValue({
+      compiled: input.compiled.output, technicalBinding: input.compiled.technicalBinding,
+      fieldBinding: input.fieldBinding, valueType: "string", value: "Шмидт Саша",
+      formatter: { version: 2, kind: "person-name.ru", sourceOrder: "family-given", pattern: "{Фамилия} {Имя}", grammaticalCase: "dative" }
+    }), { code: "person_name_ambiguous" });
+    assert.deepEqual(input.compiled.output, snapshot);
+  }
+});
 
 test("DOCX trial render writes and reads back text while preserving other content", async () => {
   const input = await compiledDocx();

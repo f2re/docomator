@@ -1,4 +1,13 @@
 import { TemplateCompilerError } from "./compiler.js";
+import {
+  declinePersonName,
+  PERSON_NAME_CASES,
+  PersonNameDeclensionError,
+  type FamilyNameRule,
+  type PersonNameCase,
+  type PersonNameGender,
+  type PersonNameParts
+} from "./person-name-declension.js";
 
 export type ScalarValueType =
   | "string"
@@ -24,6 +33,15 @@ export type ScalarFormatter =
       kind: "person-name.ru";
       sourceOrder: PersonNameSourceOrder;
       pattern: string;
+    }
+  | {
+      version: 2;
+      kind: "person-name.ru";
+      sourceOrder: PersonNameSourceOrder;
+      pattern: string;
+      grammaticalCase: PersonNameCase;
+      gender: PersonNameGender;
+      familyNameRule: FamilyNameRule;
     }
   | { version: 1; kind: "number.ru"; fractionDigits: number | null }
   | { version: 1; kind: "date.ru" }
@@ -79,12 +97,6 @@ const PERSON_NAME_TOKENS = new Set([
   "О"
 ]);
 
-interface PersonNameParts {
-  family: string;
-  given: string;
-  patronymic: string;
-}
-
 function personNameSourceOrder(value: unknown): PersonNameSourceOrder {
   if (
     typeof value === "string" &&
@@ -129,8 +141,8 @@ function compactInitials(value: string): [string, string] | null {
   return match === null ? null : [match[1] ?? "", match[2] ?? ""];
 }
 
-function parsePersonName(value: string, order: PersonNameSourceOrder): PersonNameParts {
-  const normalized = value.normalize("NFKC").trim().replace(/\s+/gu, " ");
+function parsePersonName(value: string, order: PersonNameSourceOrder, normalization: "NFKC" | "NFC" = "NFKC"): PersonNameParts {
+  const normalized = value.normalize(normalization).trim().replace(/\s+/gu, " ");
   if (normalized === "") return { family: "", given: "", patronymic: "" };
   const words = normalized.split(" ");
   if (order === "family-given-patronymic") {
@@ -163,19 +175,59 @@ function parsePersonName(value: string, order: PersonNameSourceOrder): PersonNam
   };
 }
 
+function parseDeclinablePersonName(value: string, formatter: Extract<ScalarFormatter, { version: 2 }>): PersonNameParts {
+  const normalized = value.normalize("NFC").trim().replace(/\s+/gu, " ");
+  if (!normalized) return { family: "", given: "", patronymic: "" };
+  const words = normalized.split(" ");
+  if (words.length === 1) {
+    if (formatter.sourceOrder.startsWith("family-")) return { family: normalized, given: "", patronymic: "" };
+    if (formatter.grammaticalCase === "nominative") return parsePersonName(normalized, formatter.sourceOrder, "NFC");
+    throw new PersonNameDeclensionError("given", normalized, "name_structure", formatter.grammaticalCase);
+  }
+  // The declared 3-component order also accepts a missing patronymic. This
+  // keeps «Иванов Иван» usable with the ordinary full-name default.
+  if (words.length === 2 && formatter.sourceOrder === "given-patronymic-family") {
+    const initials = compactInitials(words[0] ?? "");
+    return { family: words[1] ?? "", given: initials === null ? words[0] ?? "" : `${initials[0]}.`, patronymic: initials === null ? "" : `${initials[1]}.` };
+  }
+  if (words.length === 2 && formatter.sourceOrder === "family-given-patronymic") {
+    const initials = compactInitials(words[1] ?? "");
+    if (initials !== null) return { family: words[0] ?? "", given: `${initials[0]}.`, patronymic: `${initials[1]}.` };
+  }
+  // Compound surnames with particles have an explicit boundary at the given
+  // name (two-component order); arbitrary extra words are rejected below.
+  if (formatter.sourceOrder === "family-given" && words.length > 2) {
+    return { family: words.slice(0, -1).join(" "), given: words.at(-1) ?? "", patronymic: "" };
+  }
+  return parsePersonName(normalized, formatter.sourceOrder, "NFC");
+}
+
 function personNameInitial(value: string): string {
   return value.match(/\p{L}/u)?.[0]?.toLocaleUpperCase("ru-RU") ?? "";
 }
 
+function compoundPersonNameInitial(value: string): string {
+  return value.split(/([-‐‑])/u).map((part) => /^[-‐‑]$/u.test(part) ? `.${part}` : personNameInitial(part)).join("");
+}
+
 function formatPersonName(value: string, formatter: Extract<ScalarFormatter, { kind: "person-name.ru" }>): string {
-  const parts = parsePersonName(value, formatter.sourceOrder);
+  const sourceParts = formatter.version === 1
+    ? parsePersonName(value, formatter.sourceOrder)
+    : parseDeclinablePersonName(value, formatter);
+  // Initials never change case, and an unused name component must not make a
+  // surname-only/initials contract fail needlessly.
+  const included = ([
+    ["family", "Фамилия"], ["given", "Имя"], ["patronymic", "Отчество"]
+  ] as const).filter(([, token]) => formatter.pattern.includes(`{${token}}`)).map(([part]) => part);
+  const parts = formatter.version === 1 ? sourceParts : declinePersonName(sourceParts, formatter, included);
+  const initial = formatter.version === 1 ? personNameInitial : compoundPersonNameInitial;
   const values: Record<string, string> = {
     Фамилия: parts.family,
     Имя: parts.given,
     Отчество: parts.patronymic,
-    Ф: personNameInitial(parts.family),
-    И: personNameInitial(parts.given),
-    О: personNameInitial(parts.patronymic)
+    Ф: initial(sourceParts.family),
+    И: initial(sourceParts.given),
+    О: initial(sourceParts.patronymic)
   };
   const rendered = formatter.pattern
     .replace(PERSON_NAME_TOKEN_PATTERN, (_match, token: string) => values[token] ?? "")
@@ -228,7 +280,7 @@ export function parseScalarFormatter(
   if (value === undefined) {
     return defaultScalarFormatter(valueType);
   }
-  if (!isObject(value) || value.version !== 1) {
+  if (!isObject(value) || (value.version !== 1 && !(value.version === 2 && value.kind === "person-name.ru"))) {
     return formatterError("Сохранённый формат поля имеет неподдерживаемую версию.");
   }
   if (value.kind === "default") {
@@ -247,12 +299,26 @@ export function parseScalarFormatter(
     if (valueType !== "string" && valueType !== "text") {
       return formatterError("Формат ФИО можно применить только к текстовому полю.");
     }
-    return {
+    const base = {
       version: 1,
-      kind: "person-name.ru",
+      kind: "person-name.ru" as const,
       sourceOrder: personNameSourceOrder(value.sourceOrder),
       pattern: personNamePattern(value.pattern)
     };
+    if (value.version === 1) return { ...base, version: 1 };
+    const grammaticalCase = value.grammaticalCase ?? "nominative";
+    const gender = value.gender ?? "auto";
+    const familyNameRule = value.familyNameRule ?? "auto";
+    if (typeof grammaticalCase !== "string" || !(PERSON_NAME_CASES as readonly string[]).includes(grammaticalCase)) {
+      return formatterError("Выберите один из шести падежей ФИО.");
+    }
+    if (gender !== "auto" && gender !== "male" && gender !== "female") {
+      return formatterError("Для ФИО выберите автоматическое определение, мужской или женский род.");
+    }
+    if (familyNameRule !== "auto" && familyNameRule !== "indeclinable" && familyNameRule !== "noun" && familyNameRule !== "adjective") {
+      return formatterError("Выберите поддерживаемое правило склонения фамилии.");
+    }
+    return { ...base, version: 2, grammaticalCase: grammaticalCase as PersonNameCase, gender, familyNameRule };
   }
   if (value.kind === "number.ru") {
     if (valueType !== "number" && valueType !== "integer") {

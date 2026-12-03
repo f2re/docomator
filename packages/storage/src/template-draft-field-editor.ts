@@ -4,7 +4,6 @@ import { parseJson, stringifyJson, toJsonValue, type JsonValue } from "./json.js
 import type { MutationContext } from "./knowledge.js";
 import { DomainEventOutbox } from "./outbox.js";
 import {
-  TemplateDraftConflictError,
   type TemplateDraftFieldRecord,
   TemplateDraftNotFoundError,
   TemplateDraftValidationError,
@@ -221,15 +220,6 @@ export class TemplateDraftFieldEditor {
       const current = requireField(connection, draft.id, fieldIdValue);
       const formatterJson = input.preserveFormatter && current.field_key === key && current.value_type === valueType
         ? current.formatter_json : requestedFormatterJson;
-      const duplicate = connection
-        .prepare(
-          "SELECT id FROM template_draft_fields WHERE draft_id = ? AND field_key = ? AND id <> ?"
-        )
-        .get(draft.id, key, current.id);
-      if (duplicate !== undefined) {
-        throw new TemplateDraftConflictError(`Template field already exists: ${key}`);
-      }
-
       const unchanged =
         current.field_key === key &&
         current.label === label &&

@@ -273,6 +273,61 @@ test("duplicate identity returns typed coordinates and preview leaves no data", 
   }
 });
 
+test("repeated columns coalesce equal and blank values while conflicting cells stay repairable and space isolated", () => {
+  const fixture = createMigratedTestStore();
+  try {
+    const spaces = new SpaceRegistry(fixture.store);
+    const imports = new DataImportRegistry(fixture.store, { spaces });
+    const alpha = spaces.createSpace({ key: "repeat-a", name: "A" }, context("space-a"));
+    const beta = spaces.createSpace({ key: "repeat-b", name: "B" }, context("space-b"));
+    const mappings = ["Должность", "Должность #2"].map((column) => ({ column, createIfMissing: true, label: "Должность", valueType: "string" }));
+    const input = { ...employeeImport([
+      { "Табельный номер": "001", "ФИО": "Иванов Иван", "Должность": "Инженер", "Должность #2": "Инженер" },
+      { "Табельный номер": "002", "ФИО": "Петров Пётр", "Должность": "", "Должность #2": "Мастер" },
+      { "Табельный номер": "003", "ФИО": "Сидоров Сидор", "Должность": "Инженер", "Должность #2": "Мастер" }
+    ], mappings), sourceRowNumbers: [5, 9, 17] };
+    const betaInput = employeeImport([{ "Табельный номер": "001", "ФИО": "Иванов Иван", "Должность": "Начальник" }]);
+    imports.execute(beta.id, betaInput, context("execute-beta"));
+    const beforePlan = mutationCounts(fixture.store);
+    const plan = imports.plan(alpha.id, input, context("plan-repeat"));
+    assert.equal(plan.createdCount, 2);
+    assert.equal(plan.failedCount, 1);
+    assert.deepEqual(mutationCounts(fixture.store), beforePlan);
+    assert.equal(plan.errors[0]?.code, "conflicting_property_value");
+    assert.equal(plan.errors[0]?.rowNumber, 17);
+    assert.equal(plan.errors[0]?.column, "Должность #2");
+    assert.equal(plan.errors[0]?.rawValue, "Мастер");
+    assert.equal(plan.errors[0]?.repair.kind, "edit_cell");
+    const result = imports.execute(alpha.id, input, context("execute-repeat"));
+    assert.equal(result.propertyValueCount, 2);
+    assert.equal(spaces.listEntities(alpha.id).length, 2);
+    assert.equal(spaces.listEntities(beta.id).length, 1);
+    assert.equal(imports.execute(beta.id, betaInput, context("beta-unchanged")).unchangedCount, 1);
+    const repeated = imports.execute(alpha.id, input, context("repeat-again"));
+    assert.equal(repeated.unchangedCount, 2);
+    assert.equal(repeated.propertyValueCount, 0);
+  } finally { fixture.cleanup(); }
+});
+
+test("identical duplicate rows are skipped once and an invalid row does not reserve the key", () => {
+  const fixture = createMigratedTestStore();
+  try {
+    const spaces = new SpaceRegistry(fixture.store);
+    const imports = new DataImportRegistry(fixture.store, { spaces });
+    const space = spaces.createSpace({ key: "duplicate-safe", name: "Повторы" }, context("space"));
+    const row = { "Табельный номер": "001", "ФИО": "Иванов Иван", "Возраст": "42" };
+    const input = employeeImport([
+      { ...row, "Возраст": "не число" }, row, { ...row }
+    ], [{ column: "Возраст", createIfMissing: true, label: "Возраст", valueType: "integer" }]);
+    const result = imports.execute(space.id, input, context("execute"));
+    assert.equal(result.createdCount, 1);
+    assert.equal(result.failedCount, 1);
+    assert.equal(result.skippedCount, 1);
+    assert.equal(result.errors[0]?.code, "invalid_integer");
+    assert.equal(spaces.listEntities(space.id).length, 1);
+  } finally { fixture.cleanup(); }
+});
+
 test("invalid number is reported by machine code without parsing its message", () => {
   const fixture = createMigratedTestStore();
   try {

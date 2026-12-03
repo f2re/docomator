@@ -225,6 +225,19 @@ async function compiledRepeat(options: XlsxRepeatFixtureOptions = {}) {
   return { scalar, fields, binding, repeat, repeatFields };
 }
 
+test("XLSX repeated row accepts one source in distinct field placements", async () => {
+  const input = await compiledRepeat();
+  const result = await renderXlsxRepeatRows({
+    compiled: input.repeat.output,
+    binding: input.binding,
+    technicalBinding: input.repeat.technicalBinding,
+    fields: input.repeatFields.map((field) => ({ ...field, fieldKey: "person.count", required: true, valueType: "integer" })),
+    members: [{ memberId: "member-1", values: [5, 5] }]
+  });
+  assert.equal(result.fieldCount, 2);
+  assert.equal(result.verification.checkedValues, 2);
+});
+
 test("XLSX repeat clones a styled row, formulas and merges deterministically", async () => {
   const input = await compiledRepeat();
   const compiledEntries = await readOoxmlPackage(input.repeat.output);

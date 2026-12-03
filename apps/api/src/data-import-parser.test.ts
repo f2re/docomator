@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { buildZipFixture } from "@docomator/document-intake/testing";
 
-import { DataImportParseError, parseDataImportBuffer } from "./data-import-parser.js";
+import { applyDataImportCorrections, DataImportParseError, parseDataImportBuffer } from "./data-import-parser.js";
 
 function xlsxFixture(sheetXml: string): Buffer {
   return buildZipFixture([
@@ -42,6 +42,27 @@ function inlineCell(reference: string | null, value: string): string {
     .replaceAll(">", "&gt;");
   return `<c${coordinate} t="inlineStr"><is><t xml:space="preserve">${escaped}</t></is></c>`;
 }
+
+test("cell correction treats prototype-like headers as data and rejects ambiguous physical coordinates", () => {
+  const source = JSON.parse('{"__proto__":"исходное","constructor":"конструктор"}') as Record<string, string>;
+  const corrected = applyDataImportCorrections({
+    headers: ["__proto__", "constructor"], rows: [source, {}], sourceRowNumbers: [17, 18],
+    cellCorrections: [{ rowNumber: 17, column: "__proto__", value: "исправленное" }, { rowNumber: 18, column: "__proto__", value: "заполнено" }, { rowNumber: 17, column: "constructor", value: "новое" }]
+  });
+  assert.equal(corrected[0]?.["__proto__"], "исправленное");
+  assert.equal(corrected[1]?.["__proto__"], "заполнено");
+  assert.equal(corrected[0]?.["constructor"], "новое");
+  assert.equal(Object.getPrototypeOf(corrected[0]), null);
+  assert.equal(source["__proto__"], "исходное");
+  assert.equal(source["constructor"], "конструктор");
+  for (const sourceRowNumbers of [[17, 17], [17], [17, 18, 19], [0, 18], [17, 18.5], [17, 1_048_577]]) {
+    assert.throws(() => applyDataImportCorrections({ headers: ["__proto__"], rows: [source, {}], sourceRowNumbers, cellCorrections: [{ rowNumber: 17, column: "__proto__", value: "не применять" }] }), (error: unknown) => {
+      assert.ok(error instanceof DataImportParseError);
+      assert.equal(error.issue.code, "import_structure_invalid");
+      return true;
+    });
+  }
+});
 
 test("XLSX keeps explicit coordinates when a middle cell is omitted", async () => {
   const source = xlsxFixture(
@@ -170,6 +191,19 @@ test("invalid XLSX container has a stable file-level code", async () => {
   );
 });
 
+test("damaged ZIP and repeated XLSX cell coordinates produce structured file errors", async () => {
+  const duplicateCell = xlsxFixture(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">${inlineCell("A1", "Код")}</row><row r="2">${inlineCell("A2", "Первое")}${inlineCell("A2", "Второе")}</row></sheetData></worksheet>`);
+  for (const buffer of [Buffer.from("PK damaged zip"), duplicateCell]) {
+    await assert.rejects(() => parseDataImportBuffer({ buffer, fileName: "Повреждённый.xlsx" }), (error: unknown) => {
+      assert.ok(error instanceof DataImportParseError);
+      assert.equal(error.issue.code, "xlsx_structure_invalid");
+      assert.equal(error.issue.scope, "file");
+      assert.match(error.issue.suggestedAction, /Excel или LibreOffice/u);
+      return true;
+    });
+  }
+});
+
 test("single-column pasted table is accepted without an artificial delimiter error", async () => {
   const parsed = await parseDataImportBuffer({
     buffer: Buffer.from("ФИО\nИванов Иван Иванович\nПетров Пётр Петрович\n", "utf8"),
@@ -178,4 +212,22 @@ test("single-column pasted table is accepted without an artificial delimiter err
   assert.deepEqual(parsed.headers, ["ФИО"]);
   assert.equal(parsed.rowCount, 2);
   assert.deepEqual(parsed.sourceRowNumbers, [2, 3]);
+});
+
+test("CSV, Excel paste and XLSX preserve every repeated header even when a literal suffix collides", async () => {
+  const headers = ["ФИО", "Код", "Код", "Код #2"];
+  const values = ["Иванов Иван", "A-1", "Второе значение", "Третье значение"];
+  const xml = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">${headers.map((value) => inlineCell(null, value)).join("")}</row><row r="2">${values.map((value) => inlineCell(null, value)).join("")}</row></sheetData></worksheet>`;
+  const sources = [
+    { fileName: "source.xlsx", buffer: xlsxFixture(xml) },
+    { fileName: "source.csv", buffer: Buffer.from(`${headers.join(";")}\n${values.join(";")}`) },
+    { fileName: "Вставленная таблица.csv", buffer: Buffer.from(`${headers.join("\t")}\n${values.join("\t")}`) }
+  ];
+  for (const source of sources) {
+    const parsed = await parseDataImportBuffer(source);
+    assert.deepEqual(parsed.headers, ["ФИО", "Код", "Код #3", "Код #2"], source.fileName);
+    assert.deepEqual(parsed.headers.map((header) => parsed.rows[0]?.[header]), values, source.fileName);
+    assert.deepEqual(parsed.sourceRowNumbers, [2]);
+    assert.match(parsed.warnings.join(" "), /Все колонки сохранены/u);
+  }
 });

@@ -81,6 +81,53 @@ function keylessBody(rows: Array<Record<string, string>>) {
   };
 }
 
+test("cell corrections preserve source preview, validate physical coordinates and remain idempotent in one space", async () => {
+  const fixture = migratedFixture();
+  const app = buildApp(loadApiConfig({ DOCOMATOR_DATA_DIR: fixture.directory, DOCOMATOR_LOG_LEVEL: "fatal" }), { store: fixture.store });
+  try {
+    const spaceId = await createSpace(app);
+    const other = await app.inject({ method: "POST", url: "/api/v1/spaces", headers: requestHeaders, payload: { key: "other", name: "Другой раздел" } });
+    const otherSpaceId = (other.json() as { data: { id: string } }).data.id;
+    const base = keylessBody([{ "Табельный номер": "001", "ФИО": "Иванов Иван", "Должность": "сорок два" }]);
+    const sourceRowNumbers = [17];
+    const payload = { ...base, sourceRowNumbers, previewToken: createImportPreviewToken({ ...base, sourceRowNumbers }),
+      mappings: [{ column: "Должность", label: "Возраст", valueType: "integer", createIfMissing: true }],
+      cellCorrections: [{ rowNumber: 17, column: "Должность", value: "42" }] };
+    const plan = await app.inject({ method: "POST", url: `/api/v1/spaces/${spaceId}/data-import/plan`, headers: requestHeaders, payload });
+    assert.equal(plan.statusCode, 200, plan.body);
+    assert.equal(plan.json().data.createdCount, 1);
+    assert.equal(plan.json().data.failedCount, 0);
+    assert.equal(payload.rows[0]?.["Должность"], "сорок два");
+    const before = await app.inject({ method: "GET", url: `/api/v1/spaces/${spaceId}/entities?limit=500` });
+    assert.equal(before.json().data.length, 0);
+    for (const cellCorrections of [
+      [{ rowNumber: 18, column: "Должность", value: "42" }],
+      [{ rowNumber: 17, column: "Чужая колонка", value: "42" }],
+      [payload.cellCorrections[0], payload.cellCorrections[0]]
+    ]) {
+      const invalid = await app.inject({ method: "POST", url: `/api/v1/spaces/${spaceId}/data-import/execute`, headers: requestHeaders, payload: { ...payload, cellCorrections } });
+      assert.equal(invalid.statusCode, 400, invalid.body);
+      assert.equal(invalid.json().error.code, "import_correction_invalid");
+    }
+    const ambiguous = { ...payload, rows: [...payload.rows, { ...payload.rows[0], "Табельный номер": "002" }], sourceRowNumbers: [17, 17] };
+    ambiguous.previewToken = createImportPreviewToken(ambiguous);
+    const invalidRows = await app.inject({ method: "POST", url: `/api/v1/spaces/${spaceId}/data-import/execute`, headers: requestHeaders, payload: ambiguous });
+    assert.equal(invalidRows.statusCode, 400, invalidRows.body);
+    assert.equal(invalidRows.json().error.code, "import_structure_invalid");
+    const first = await app.inject({ method: "POST", url: `/api/v1/spaces/${spaceId}/data-import/execute`, headers: requestHeaders, payload });
+    assert.equal(first.statusCode, 201, first.body);
+    assert.equal(first.json().data.createdCount, 1);
+    const repeated = await app.inject({ method: "POST", url: `/api/v1/spaces/${spaceId}/data-import/execute`, headers: requestHeaders, payload });
+    assert.equal(repeated.statusCode, 201, repeated.body);
+    assert.equal(repeated.json().data.unchangedCount, 1);
+    assert.equal(repeated.json().data.propertyValueCount, 0);
+    const otherEntities = await app.inject({ method: "GET", url: `/api/v1/spaces/${otherSpaceId}/entities?limit=500` });
+    assert.equal(otherEntities.json().data.length, 0);
+    const tampered = await app.inject({ method: "POST", url: `/api/v1/spaces/${spaceId}/data-import/plan`, headers: requestHeaders, payload: { ...payload, rows: [{ ...payload.rows[0], "Должность": "99" }] } });
+    assert.equal(tampered.statusCode, 409, tampered.body);
+  } finally { await app.close(); fixture.cleanup(); }
+});
+
 test("keyless API plans and imports employees without returning generated keys", async () => {
   const fixture = migratedFixture();
   const app = buildApp(

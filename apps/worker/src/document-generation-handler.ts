@@ -3,6 +3,7 @@ import {
   DocumentGenerationRegistry,
   documentValueMissing,
   resolveDocumentMemberValues,
+  toJsonValue,
   type JsonValue
 } from "@docomator/storage";
 import {
@@ -12,6 +13,8 @@ import {
   renderScalarValues,
   parseDocxRepeatRowContract,
   parseXlsxRepeatRowContract,
+  PersonNameDeclensionError,
+  TemplateCompilerError,
   writeOoxmlPackage,
   type CompiledTechnicalBinding,
   type OoxmlPackageEntry,
@@ -61,6 +64,17 @@ function safeName(value: string, fallback: string): string {
 
 function errorPayload(message: string, code = "document_generation_failed"): JsonValue {
   return { code, message };
+}
+
+function structuredGenerationError(error: unknown): JsonValue {
+  if (error instanceof TemplateCompilerError) {
+    return {
+      code: error.code,
+      message: error.userMessage,
+      ...(error instanceof PersonNameDeclensionError ? { details: toJsonValue(error.details) } : {})
+    };
+  }
+  return errorPayload(error instanceof Error ? error.message : String(error));
 }
 
 function throwIfInterrupted(signal: AbortSignal, message: string): void {
@@ -263,25 +277,34 @@ export function createDocumentGenerationHandler(
             );
             continue;
           }
-          const rendered = await renderScalarValues({
-            compiled,
-            fields: work.template.fields.map((field, index) => {
-              const value = resolved.values[index];
-              const emptyOptional = !field.required && documentValueMissing(value);
-              return {
-                fieldId: field.id,
-                fieldKey: field.key,
-                technicalBinding:
-                  field.technicalBinding as unknown as CompiledTechnicalBinding,
-                fieldBinding: field.binding as unknown as ScalarFieldBinding,
-                valueType: (emptyOptional
-                  ? "string"
-                  : field.valueType) as ScalarValueType,
-                value: emptyOptional ? "" : value,
-                ...(emptyOptional ? {} : { formatter: field.formatter })
-              };
-            })
-          });
+          let rendered: Awaited<ReturnType<typeof renderScalarValues>>;
+          try {
+            rendered = await renderScalarValues({
+              compiled,
+              fields: work.template.fields.map((field, index) => {
+                const value = resolved.values[index];
+                const emptyOptional = !field.required && documentValueMissing(value);
+                return {
+                  fieldId: field.id,
+                  fieldKey: field.key,
+                  technicalBinding:
+                    field.technicalBinding as unknown as CompiledTechnicalBinding,
+                  fieldBinding: field.binding as unknown as ScalarFieldBinding,
+                  valueType: (emptyOptional
+                    ? "string"
+                    : field.valueType) as ScalarValueType,
+                  value: emptyOptional ? "" : value,
+                  ...(emptyOptional ? {} : { formatter: field.formatter })
+                };
+              })
+            });
+          } catch (error) {
+            if (!(error instanceof TemplateCompilerError)) throw error;
+            // An ambiguous value belongs to this member. Other valid outputs
+            // remain independently renderable and retry never recreates them.
+            options.registry.failUnit(unit.id, structuredGenerationError(error), context);
+            continue;
+          }
           const outputName = unitFileName(
             unit.position,
             member.displayName,
@@ -325,7 +348,7 @@ export function createDocumentGenerationHandler(
       }
       const message = error instanceof Error ? error.message : String(error);
       try {
-        options.registry.failJob(jobId, errorPayload(message), context);
+        options.registry.failJob(jobId, structuredGenerationError(error), context);
       } catch {
         // The original error is more useful to the worker queue.
       }

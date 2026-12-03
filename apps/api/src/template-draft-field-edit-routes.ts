@@ -1,8 +1,9 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 
+import { personNameFormatter, personNameOptionsSchema, type PersonNameOptions } from "./template-person-name-options.js";
+
 import {
-  defaultScalarFormatter,
-  parseScalarFormatter
+  defaultScalarFormatter
 } from "@docomator/template-compiler";
 import {
   type JsonValue,
@@ -34,14 +35,7 @@ interface UpdateFieldBody {
   required?: boolean;
   decimalPlaces?: number;
   timeZone?: string;
-  personName?: {
-    sourceOrder:
-      | "family-given-patronymic"
-      | "given-patronymic-family"
-      | "family-given"
-      | "given-family";
-    pattern: string;
-  };
+  personName?: PersonNameOptions;
 }
 
 const idSchema = {
@@ -93,12 +87,7 @@ function formatterFor(body: UpdateFieldBody): JsonValue {
             : { fractionDigits: body.decimalPlaces }),
           ...(body.timeZone === undefined ? {} : { timeZone: body.timeZone })
         })
-      : parseScalarFormatter(body.valueType, {
-          version: 1,
-          kind: "person-name.ru",
-          sourceOrder: body.personName.sourceOrder,
-          pattern: body.personName.pattern
-        });
+      : personNameFormatter(body.valueType, body.personName);
   return toJsonValue(formatter);
 }
 
@@ -144,23 +133,7 @@ export function registerTemplateDraftFieldEditRoutes(
               maxLength: 100,
               pattern: "^(?:UTC|[A-Za-z_]+(?:/[A-Za-z0-9_+.-]+)+)$"
             },
-            personName: {
-              type: "object",
-              additionalProperties: false,
-              required: ["sourceOrder", "pattern"],
-              properties: {
-                sourceOrder: {
-                  type: "string",
-                  enum: [
-                    "family-given-patronymic",
-                    "given-patronymic-family",
-                    "family-given",
-                    "given-family"
-                  ]
-                },
-                pattern: { type: "string", minLength: 1, maxLength: 160 }
-              }
-            }
+            personName: personNameOptionsSchema
           }
         }
       }

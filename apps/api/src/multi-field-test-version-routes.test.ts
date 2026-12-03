@@ -109,7 +109,7 @@ function repeatSourceXlsx(): Buffer {
   return buildZipFixture(entries);
 }
 
-async function createDraftWithFields(app: ReturnType<typeof buildApp>) {
+async function createDraftWithFields(app: ReturnType<typeof buildApp>, repeatedSource = false) {
   const source = await app.inject({
     method: "POST",
     url: `/api/v1/spaces/${DEFAULT_SPACE_ID}/document-sources/quarantine?fileName=${encodeURIComponent("Письмо.docx")}`,
@@ -151,7 +151,7 @@ async function createDraftWithFields(app: ReturnType<typeof buildApp>) {
     }
   ] as const;
   const fields: Array<{ id: string; key: string }> = [];
-  for (const definition of definitions) {
+  for (const [index, definition] of definitions.entries()) {
     const element = draft.structure.elements.find(
       (candidate) =>
         candidate.kind === "paragraph" && candidate.text === definition.text
@@ -162,11 +162,12 @@ async function createDraftWithFields(app: ReturnType<typeof buildApp>) {
       url: `/api/v1/spaces/${DEFAULT_SPACE_ID}/template-drafts/${draft.id}/fields`,
       headers: { "content-type": "application/json" },
       payload: {
-        key: definition.key,
+        key: repeatedSource ? "person.recipient" : definition.key,
         label: definition.label,
         valueType: definition.valueType,
         required: true,
-        elementId: element.id
+        elementId: element.id,
+        ...(repeatedSource ? { personName: { sourceOrder: "family-given", pattern: "{Фамилия} {Имя}", grammaticalCase: index === 0 ? "nominative" : "dative", gender: "auto", familyNameRule: "auto" } } : {})
       }
     });
     assert.equal(response.statusCode, 201, response.body);
@@ -174,6 +175,36 @@ async function createDraftWithFields(app: ReturnType<typeof buildApp>) {
   }
   return { draftId: draft.id, fields };
 }
+
+test("API saves repeated custom source placements independently and preserves space boundaries", async () => {
+  const { app, dataDir } = await testApp();
+  try {
+    const setup = await createDraftWithFields(app, true);
+    assert.equal(new Set(setup.fields.map((field) => field.id)).size, 2);
+    assert.deepEqual(setup.fields.map((field) => field.key), ["person.recipient", "person.recipient"]);
+    const payload = { values: setup.fields.map((field) => ({ fieldId: field.id, value: "Иванов Иван" })) };
+    const url = `/api/v1/spaces/${DEFAULT_SPACE_ID}/template-drafts/${setup.draftId}/trial-all`;
+    const response = await app.inject({ method: "POST", url, payload });
+    assert.equal(response.statusCode, 201, response.body);
+    const version = response.json().data.version;
+    assert.equal(version.fieldCount, 2);
+    assert.equal(version.sampleValues.version, 2);
+    assert.equal(Object.keys(version.sampleValues.byFieldId).length, 2);
+    assert.deepEqual(new Set(version.fields.map((field: { readBackValue: string }) => field.readBackValue)), new Set(["Иванов Иван", "Иванову Ивану"]));
+    const repeated = await app.inject({ method: "POST", url, payload });
+    assert.equal(repeated.statusCode, 201, repeated.body);
+    assert.equal(repeated.json().data.version.id, version.id);
+    const otherSpace = await app.inject({ method: "POST", url: "/api/v1/spaces", payload: { key: "other-repeated", name: "Другой раздел" } });
+    assert.equal(otherSpace.statusCode, 201, otherSpace.body);
+    const other = otherSpace.json().data.id;
+    const denied = await app.inject({ method: "POST", url: url.replace(DEFAULT_SPACE_ID, other), payload });
+    assert.equal(denied.statusCode, 404, denied.body);
+    const deniedUpdate = await app.inject({ method: "PUT", url: `/api/v1/spaces/${other}/template-drafts/${setup.draftId}/fields/${setup.fields[0]?.id}`, payload: { key: "person.recipient", label: "Другой получатель", valueType: "string", required: true } });
+    assert.equal(deniedUpdate.statusCode, 404, deniedUpdate.body);
+    const draft = await app.inject({ method: "GET", url: `/api/v1/spaces/${DEFAULT_SPACE_ID}/template-drafts/${setup.draftId}` });
+    assert.deepEqual(draft.json().data.fields.map((field: { formatter: { grammaticalCase: string } }) => field.formatter.grammaticalCase).sort(), ["dative", "nominative"]);
+  } finally { await app.close(); await fsPromises.rm(dataDir, { recursive: true, force: true }); }
+});
 
 test("API creates, reads and downloads a complete multi-field tested version", async () => {
   const { app, dataDir } = await testApp();

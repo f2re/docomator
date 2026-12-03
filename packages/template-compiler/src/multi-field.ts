@@ -350,11 +350,6 @@ function normalizeCompileFields(
     "Набор содержит повторяющийся идентификатор поля."
   );
   unique(
-    normalized.map((field) => field.key),
-    "duplicate_field_key",
-    "Набор содержит повторяющийся ключ поля."
-  );
-  unique(
     normalized.map((field) => coordinate(field.binding)),
     "duplicate_field_coordinate",
     "Два поля не могут использовать одну структурную координату."
@@ -689,11 +684,6 @@ function normalizeRenderFields(
     normalized.map((field) => field.fieldId),
     "duplicate_field_id",
     "Набор значений содержит повторяющийся идентификатор поля."
-  );
-  unique(
-    normalized.map((field) => field.fieldKey),
-    "duplicate_field_key",
-    "Набор значений содержит повторяющийся ключ поля."
   );
   unique(
     normalized.map((field) => field.technicalBinding.identifier),

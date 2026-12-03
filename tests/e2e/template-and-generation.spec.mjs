@@ -607,9 +607,7 @@ test("мастер предлагает варианты ФИО и отправ�
   );
 
   expect(scenario.fieldRequests).toHaveLength(1);
-  expect(scenario.fieldRequests[0].key).toMatch(
-    /^subject\.name_[0-9a-f]{8}\.display_name$/u
-  );
+  expect(scenario.fieldRequests[0].key).toBe("subject.display_name");
   expect(scenario.fieldRequests[0]).toMatchObject({
     label: "ФИО сотрудника",
     valueType: "string",

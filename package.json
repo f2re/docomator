@@ -1,6 +1,6 @@
 {
   "name": "docomator",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "private": true,
   "description": "Автономная платформа формирования и автоматизации документов DOCX и XLSX с локальной поддержкой ИИ.",
   "type": "module",

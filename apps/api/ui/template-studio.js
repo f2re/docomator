@@ -12,19 +12,20 @@ function studioToolbar(report) {
       <button type="button" class="primary-button" id="documentTemplateSave" data-save-configured-template${count ? '' : ' disabled'}>Сохранить шаблон</button>
     </div>
   </header>
-  <div class="studio-guidance-rail" aria-label="Порядок действий">
-    <span class="studio-guidance-step"><span class="studio-step-num">1</span> Выберите текст или ячейку слева</span>
-    <span class="studio-guidance-arrow" aria-hidden="true">→</span>
-    <span class="studio-guidance-step"><span class="studio-step-num">2</span> Назначьте поле в панели</span>
-    <span class="studio-guidance-arrow" aria-hidden="true">→</span>
-    <span class="studio-guidance-step"><span class="studio-step-num">3</span> Сохраните шаблон</span>
-  </div>
   <p class="studio-direction">Выделите текст или выберите ячейку → назначьте поле → сохраните шаблон.</p>
   <section id="studioFieldList" class="studio-field-list" aria-label="Назначенные поля" hidden></section>`;
 }
 
 function studioRefreshBindings() {
   const fields = Array.isArray(structureDraft?.fields) ? structureDraft.fields : [];
+  const byElement = new Map();
+  const sourceCounts = new Map();
+  for (const field of fields) {
+    sourceCounts.set(field.key, (sourceCounts.get(field.key) || 0) + 1);
+    for (const id of [field.elementId, field.binding?.elementId]) {
+      if (id && !byElement.has(id)) byElement.set(id, field);
+    }
+  }
   const count = document.querySelector('#studioFieldCount');
   if (count) count.textContent = String(fields.length);
   const save = document.querySelector('#documentTemplateSave');
@@ -32,18 +33,28 @@ function studioRefreshBindings() {
   if (save) save.disabled = fields.length === 0 || fieldBusy || rowEditorBusy || Boolean(studioEditRun) || Boolean(configuredTemplateSave);
   const list = document.querySelector('#studioFieldList');
   if (list) {
-    list.innerHTML = fields.length ? fields.map((field) => `<button type="button" class="secondary-button" data-studio-field="${structureEscape(field.id)}">${structureEscape(field.label)}${field.required ? ' · обязательное' : ''}</button>`).join('') : '<p>Назначенных полей пока нет. Выберите место в документе.</p>';
+    const elements = new Map((structureReport?.elements || []).map((element) => [element.id, element]));
+    list.innerHTML = fields.length ? fields.map((field) => {
+      const element = elements.get(field.elementId || field.binding?.elementId);
+      const location = sourceCounts.get(field.key) > 1 && element ? ` · ${structureLocation(element)}` : '';
+      const grammaticalCase = field.formatter?.grammaticalCase;
+      const caseLabel = grammaticalCase && grammaticalCase !== 'nominative' && structureNameCases[grammaticalCase]
+        ? ` · ${structureNameCases[grammaticalCase].split(' ·')[0].toLocaleLowerCase('ru-RU')}` : '';
+      return `<button type="button" class="secondary-button" data-studio-field="${structureEscape(field.id)}">${structureEscape(field.label + location + caseLabel)}${field.required ? ' · обязательное' : ''}</button>`;
+    }).join('') : '<p>Назначенных полей пока нет. Выберите место в документе.</p>';
   }
   document.querySelectorAll('#documentStructureResult [data-structure-id]').forEach((target) => {
-    const field = fields.find((item) => item.elementId === target.dataset.structureId || item.binding?.elementId === target.dataset.structureId);
+    const field = byElement.get(target.dataset.structureId);
     target.classList.toggle('is-bound', Boolean(field));
-    target.querySelector(':scope > .studio-binding-label')?.remove();
-    if (!field) return;
-    const marker = document.createElement('span');
-    marker.className = 'studio-binding-label';
+    let marker = target.querySelector(':scope > .studio-binding-label');
+    if (!field) { marker?.remove(); return; }
+    if (!marker) {
+      marker = document.createElement('span');
+      marker.className = 'studio-binding-label';
+      marker.setAttribute('aria-hidden', 'true');
+      target.append(marker);
+    }
     marker.textContent = `Поле: ${field.label}`;
-    marker.setAttribute('aria-hidden', 'true');
-    target.append(marker);
   });
 }
 
@@ -83,20 +94,36 @@ function studioRenderExistingField(element) {
     <form id="studioEditForm" data-field-id="${structureEscape(field.id)}">
       <label><span>Поле для подстановки</span><select id="studioEditProperty" data-searchable-select><option value="${structureEscape(field.key)}">${structureEscape(field.label)}</option>${definitions.map((item) => `<option value="${structureEscape(item.key)}">${structureEscape(item.label)}</option>`).join('')}</select></label>
       <label class="structure-required-field"><input type="checkbox" id="studioEditRequired"${field.required ? ' checked' : ''}/><span>Обязательное поле</span></label>
-      <p class="studio-field-format">Текущее оформление сохраняется при изменении обязательности.</p>
+      ${field.formatter?.kind === 'person-name.ru' ? `<section id="studioEditNameOptions" class="structure-name-options" aria-label="Запись ФИО">${structureNameInflectionControls(field.formatter, 'studioEditName')}<output class="structure-name-preview" id="studioEditNamePreview"></output></section>` : '<p class="studio-field-format">Текущее оформление сохраняется при изменении обязательности.</p>'}
       <div class="studio-edit-actions"><button class="primary-button" type="submit">Сохранить назначение</button><button class="quiet-button" type="button" data-studio-remove="${structureEscape(field.id)}">Снять назначение</button></div>
       <p role="status" id="studioEditStatus">Снятие назначения не удаляет текст документа и данные карточек.</p>
     </form>`;
   studioRefreshBindings();
   globalThis.docomatorSearchableSelect?.enhanceAll(panel);
+  const updateNamePreview = () => {
+    const options = panel.querySelector('#studioEditNameOptions');
+    if (!options) return;
+    options.hidden = panel.querySelector('#studioEditProperty').value !== field.key;
+    const { source, result, note } = structureNameExample(field.formatter.pattern, field.formatter.sourceOrder, structureNameInflectionSettings(options));
+    panel.querySelector('#studioEditNamePreview').textContent = `Пример: «${source}» → «${result}».${note}`;
+  };
+  panel.querySelector('#studioEditProperty').addEventListener('change', updateNamePreview);
+  panel.querySelectorAll('[data-person-name-case], [data-person-name-gender], [data-person-name-family-rule]').forEach((control) => control.addEventListener('change', updateNamePreview));
+  updateNamePreview();
   panel.querySelector('#studioEditForm').addEventListener('submit', (event) => { event.preventDefault(); void studioChangeField(field, false); });
   rowEditorInstallEntry(element);
   return true;
 }
 
-function studioPreservedFormatter(field) {
+function studioPreservedFormatter(field, form) {
   const formatter = field.formatter;
-  if (formatter?.kind === 'person-name.ru') return { personName: { sourceOrder: formatter.sourceOrder, pattern: formatter.pattern } };
+  if (formatter?.kind === 'person-name.ru') return { personName: {
+    sourceOrder: formatter.sourceOrder,
+    pattern: formatter.pattern,
+    ...(form ? structureNameInflectionSettings(form, formatter.version === 2) : formatter.version === 2 ? {
+      grammaticalCase: formatter.grammaticalCase, gender: formatter.gender, familyNameRule: formatter.familyNameRule
+    } : {})
+  } };
   if (formatter?.kind === 'number.ru' && formatter.fractionDigits !== null) return { decimalPlaces: formatter.fractionDigits };
   if (formatter?.kind === 'date-time.ru') return { timeZone: formatter.timeZone };
   return {};
@@ -135,7 +162,7 @@ async function studioChangeField(field, remove) {
     if (latest) {
       try {
         const response = await structureFetchJson(`${endpoint}/fields/${encodeURIComponent(field.id)}`, remove ? { method: 'DELETE' } : {
-          method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key, label: definition.label, valueType: definition.valueType, required, ...(key === field.key ? studioPreservedFormatter(latest) : {}) })
+          method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key, label: definition.label, valueType: definition.valueType, required, ...(key === field.key ? studioPreservedFormatter(latest, form) : {}) })
         });
         if (!remove) confirmedField = response.data.field;
       } catch (error) {
@@ -230,9 +257,41 @@ document.addEventListener('click', (event) => {
 document.addEventListener('change', (event) => {
   if (!event.target.matches?.('[data-studio-zoom]')) return;
   const editor = event.target.closest('.template-visual-editor, .studio-editor');
-  if (editor) editor.dataset.studioScale = ['100', '125', '150'].includes(event.target.value) ? event.target.value : 'fit';
+  if (editor) {
+    editor.dataset.studioScale = ['100', '125', '150'].includes(event.target.value) ? event.target.value : 'fit';
+    studioResizeCanvas(editor);
+  }
 });
+
+// Source dimensions never change with viewport size. Only a bounded visual zoom
+// changes; all selectable places retain the server's Document IR identities.
+let studioCanvasObserver;
+function studioResizeCanvas(editor) {
+  if (!editor?.isConnected) return;
+  const selectedScale = editor.dataset.studioScale || 'fit';
+  editor.querySelectorAll('[data-studio-zoom-surface]').forEach((surface) => {
+    const viewport = surface.closest('.template-xlsx-grid-wrap, .template-visual-canvas');
+    if (!viewport || !surface.offsetWidth) return;
+    const computed = getComputedStyle(viewport);
+    const available = viewport.clientWidth - parseFloat(computed.paddingLeft || '0') - parseFloat(computed.paddingRight || '0');
+    const scale = selectedScale === 'fit' ? Math.max(1, Math.min(100, Math.floor(100 * available / surface.offsetWidth))) : Number(selectedScale);
+    const value = String(scale);
+    if (surface.dataset.studioZoomSurface !== value) surface.dataset.studioZoomSurface = value;
+  });
+}
+
+function studioObserveCanvas(editor) {
+  studioCanvasObserver?.disconnect();
+  if (!editor) return;
+  studioResizeCanvas(editor);
+  if (typeof ResizeObserver !== 'function') return;
+  studioCanvasObserver = new ResizeObserver(() => studioResizeCanvas(editor));
+  editor.querySelectorAll('.template-visual-canvas, .template-xlsx-grid-wrap, [data-studio-zoom-surface]').forEach((surface) => studioCanvasObserver.observe(surface));
+}
+
+window.addEventListener('resize', () => studioResizeCanvas(document.querySelector('.template-visual-editor')));
 document.addEventListener('docomator:space-changed', () => {
+  studioCanvasObserver?.disconnect();
   studioEditRun = null;
   studioGenerationIntent = null;
   document.querySelectorAll('[data-studio-handoff]').forEach((item) => item.remove());

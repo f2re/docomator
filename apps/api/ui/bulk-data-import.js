@@ -9,6 +9,8 @@ let bulkImportPlanSpaceId = null;
 let bulkImportSession = 0;
 let bulkImportPropertyDefinitions = [];
 let bulkImportHistoryVersion = 0;
+let bulkImportInputRevision = 0;
+const bulkImportCellCorrections = new Map();
 let showBulkImportOperationIssue = () => {};
 
 const BULK_IMPORT_VALUE_TYPES = new Set([
@@ -40,6 +42,7 @@ function clearBulkImportState(message) {
   bulkImportSession += 1;
   bulkImportBusy = false;
   bulkImportPreview = null;
+  bulkImportCellCorrections.clear();
   bulkImportPlan = null;
   bulkImportSpaceId = null;
   bulkImportPlanSpaceId = null;
@@ -266,6 +269,7 @@ function bulkImportGuessValueType(header) {
   const semantic = bulkImportSemanticKey(header);
   const values = bulkImportColumnValues(header);
   if (["birth_date", "passport_issue_date"].includes(semantic) || /дата|день рождения/u.test(normalized)) return "date";
+  if (["personnel_number", "student_number", "passport_series", "passport_number", "passport_department_code", "phone", "snils", "inn"].includes(semantic) || /номер|код|идентификатор/u.test(normalized)) return "string";
   if (/примечание|комментарий|описание|тема науч|тема работ|кем выдан/u.test(normalized)) return "text";
   if (/да нет|признак|активен|является/u.test(normalized)) return "boolean";
   if (/оклад|ставка|сумма|процент|коэффициент/u.test(normalized)) return "number";
@@ -288,12 +292,19 @@ function bulkImportBestProperty(header) {
     if (remembered) return { property: remembered, score: 1, source: "remembered" };
   }
   let best = null;
+  let tied = false;
+  const numberedColumn = / #\d+$/u.test(header);
   for (const property of bulkImportPersonProperties()) {
     const candidates = [property.label, ...(Array.isArray(property.aliases) ? property.aliases : [])];
-    const score = Math.max(...candidates.map((candidate) => bulkImportSimilarity(header, candidate)));
-    if (!best || score > best.score) best = { property, score, source: score === 1 ? "exact" : "similar" };
+    const score = Math.max(...candidates.map((candidate) => numberedColumn
+      ? (normalizeBulkImportText(header) === normalizeBulkImportText(candidate) ? 1 : 0)
+      : bulkImportSimilarity(header, candidate)));
+    if (!best || score > best.score) {
+      best = { property, score, source: score === 1 ? "exact" : "similar" };
+      tied = false;
+    } else if (score === best.score) tied = true;
   }
-  return best && best.score >= 0.68 ? best : null;
+  return best && !tied && best.score >= 0.68 ? best : null;
 }
 function bulkImportGuessProperty(header) {
   const match = bulkImportBestProperty(header);
@@ -327,8 +338,15 @@ function bulkImportMappingRow(header, index, identityColumn, displayNameColumn) 
   const guessed = bulkImportGuessProperty(header);
   const meta = bulkImportMatchMeta.get(header) || { score: 0 };
   const isDisplayName = header === displayNameColumn;
-  const confident = guessed && meta.score >= 0.72;
+  const priorColumn = [...bulkImportMatchMeta].find(([column, match]) => column !== header && match.autoTarget === guessed?.key)?.[0];
+  const distinctValues = priorColumn && bulkImportPreview?.rows?.some((row) => {
+    const left = String(row[priorColumn] || "").trim();
+    const right = String(row[header] || "").trim();
+    return left && right && left !== right;
+  });
+  const confident = guessed && meta.score >= 0.72 && !distinctValues;
   const mode = isDisplayName ? "skip" : confident ? `existing:${guessed.key}` : "create";
+  bulkImportMatchMeta.set(header, { ...meta, autoTarget: mode.startsWith("existing:") ? guessed.key : null });
   const type = bulkImportGuessValueType(header);
   const sensitivity = bulkImportSensitivity(header);
   const uniqueValues = type === "enum" ? bulkImportUniqueValues(header, 100) : [];
@@ -336,7 +354,7 @@ function bulkImportMappingRow(header, index, identityColumn, displayNameColumn) 
   const confidence = isDisplayName
     ? '<span class="bulk-import-confidence is-ready">ФИО</span>'
     : guessed
-      ? `<span class="bulk-import-confidence ${meta.score >= 0.9 ? "is-ready" : meta.score >= 0.72 ? "is-medium" : "is-review"}">${Math.round(meta.score * 100)}% совпадение</span>`
+      ? `<span class="bulk-import-confidence ${confident ? "is-ready" : "is-review"}">${confident ? "Поле найдено" : "Проверьте назначение"}</span>`
       : '<span class="bulk-import-confidence is-review">Новое поле</span>';
   const note = isDisplayName
     ? "Используется как имя человека"
@@ -348,7 +366,7 @@ function bulkImportMappingRow(header, index, identityColumn, displayNameColumn) 
     <label><span>Куда перенести</span><select data-bulk-mapping-mode aria-label="Куда перенести колонку ${escapeHtml(header)}">
       <option value="skip"${mode === "skip" ? " selected" : ""}>Не переносить</option>
       <option value="create"${mode === "create" ? " selected" : ""}>Создать новое поле</option>
-      ${bulkImportPropertyOptions(guessed?.key || "")}
+      ${bulkImportPropertyOptions(mode.startsWith("existing:") ? guessed.key : "")}
     </select></label>
     <label data-bulk-create-field${mode === "create" ? "" : " hidden"}><span>Название поля</span><input data-bulk-property-label type="text" value="${escapeHtml(header)}" maxlength="300" /></label>
     <label data-bulk-create-field${mode === "create" ? "" : " hidden"}><span>Тип значения</span><select data-bulk-value-type>${bulkImportTypeOptions(type)}</select></label>
@@ -421,12 +439,14 @@ function bulkImportIdentityGuess(preview, displayNameColumn) {
   );
   return preferred || displayNameColumn || preview.headers[0] || "";
 }
-async function previewBulkImportBytes(fileName, bytes) {
+async function previewBulkImportBytes(fileName, bytes, sourceKind = "paste") {
   if (bulkImportBusy) return;
   const message = document.querySelector("#bulkImportMessage");
   if (!message) return;
   const previousPreview = bulkImportPreview;
   const previousSpaceId = bulkImportSpaceId;
+  const previousPlan = bulkImportPlan;
+  const previousPlanSpaceId = bulkImportPlanSpaceId;
   const context = globalThis.docomatorCaptureSpaceContext();
   const spaceId = context.spaceId;
   if (!spaceId) {
@@ -439,7 +459,10 @@ async function previewBulkImportBytes(fileName, bytes) {
   bulkImportBusy = true;
   bulkImportPlan = null;
   message.className = "bulk-import-message is-loading";
-  message.textContent = "Разбираем вставленную таблицу и определяем поля…";
+  message.textContent = "Читаем таблицу и определяем поля…";
+  const sourceButtons = [...document.querySelectorAll("#bulkImportPreviewButton, #bulkImportPastePreview, #bulkImportExecute")]
+    .map((button) => ({ button, wasDisabled: button.disabled }));
+  sourceButtons.forEach(({ button }) => { button.disabled = true; });
   try {
     await loadBulkImportPropertyDefinitions();
     if (requestSession !== bulkImportSession || !context.isCurrent()) return;
@@ -452,8 +475,10 @@ async function previewBulkImportBytes(fileName, bytes) {
     if (requestSession !== bulkImportSession || !bulkImportSpaceMatches(spaceId)) return;
     if (!response.ok) throw bulkImportResponseError(body, response, "Не удалось прочитать таблицу.");
     bulkImportPreview = body.data;
+    bulkImportCellCorrections.clear();
+    bulkImportInputRevision += 1;
     message.className = "bulk-import-message is-success";
-    message.textContent = `Таблица прочитана: ${body.data.rowCount} строк. Проверьте автоматическое сопоставление.`;
+    message.textContent = `${sourceKind === "file" ? "Файл прочитан" : "Таблица прочитана"}: ${body.data.rowCount} строк. Проверьте автоматическое сопоставление.`;
     renderBulkImportPreview(body.data);
     setBulkImportStep(2);
     document.querySelector("#bulkImportDisplayNameColumn")?.focus();
@@ -461,13 +486,18 @@ async function previewBulkImportBytes(fileName, bytes) {
     if (requestSession !== bulkImportSession || !context.isCurrent()) return;
     bulkImportPreview = previousPreview;
     bulkImportSpaceId = previousSpaceId;
+    bulkImportPlan = previousPlan;
+    bulkImportPlanSpaceId = previousPlanSpaceId;
     message.className = "bulk-import-message is-error";
     message.textContent = error instanceof Error ? error.message : "Не удалось прочитать таблицу.";
     if (typeof showBulkImportOperationIssue === "function") {
       showBulkImportOperationIssue(error);
     }
   } finally {
-    if (requestSession === bulkImportSession) bulkImportBusy = false;
+    if (requestSession === bulkImportSession) {
+      bulkImportBusy = false;
+      sourceButtons.forEach(({ button, wasDisabled }) => { button.disabled = wasDisabled; });
+    }
   }
 }
 function switchBulkImportSource(mode) {
@@ -624,7 +654,7 @@ function renderBulkImportPreview(preview) {
     <label class="bulk-import-group-option"><input id="bulkImportCreateGroup" type="checkbox"${studentDetected ? " checked" : ""} /><span><strong>Собрать импортированных людей в группу</strong><small>Группа нужна для одного сводного документа и расписаний.</small></span></label>
     <div id="bulkImportGroupFields" class="bulk-import-group-fields"${studentDetected ? "" : " hidden"}><label class="generation-field"><span>Название группы</span><input id="bulkImportGroupName" type="text" maxlength="300" value="${studentDetected ? "Студенты — темы научных работ" : `Импорт от ${new Date().toLocaleDateString("ru-RU")}`}" /></label></div>
     <details class="bulk-import-source-preview"><summary>Посмотреть первые строки</summary><div class="bulk-import-table-wrap"><table class="bulk-import-table"><thead><tr>${preview.headers.map((header) => `<th data-source-column="${escapeHtml(header)}">${escapeHtml(header)}</th>`).join("")}</tr></thead><tbody>${preview.sampleRows.slice(0, 10).map((row, rowIndex) => `<tr data-source-row-number="${escapeHtml(String(preview.sampleRowNumbers?.[rowIndex] ?? preview.sourceRowNumbers?.[rowIndex] ?? rowIndex + 2))}">${preview.headers.map((header) => `<td data-source-column="${escapeHtml(header)}">${escapeHtml(row[header] || "")}</td>`).join("")}</tr>`).join("")}</tbody></table></div></details>
-    <div id="bulkImportPlan" class="bulk-import-plan"><p>Нажмите «Проверить»: система выполнит полный импорт в транзакции и откатит его, чтобы показать точный результат без сохранения.</p></div>
+    <div id="bulkImportPlan" class="bulk-import-plan"><p>Проверьте сопоставление и нажмите «Проверить». До команды «Импортировать» данные не сохраняются.</p></div>
     <div class="bulk-import-submit-row"><button class="primary-button" id="bulkImportPlanButton" type="button">Проверить ${preview.rowCount} строк</button><p>Пустые ячейки не стирают уже заполненные сведения.</p></div>
   </section>`;
   decorateBulkImportPreview(preview);
@@ -638,6 +668,9 @@ async function triggerBulkImportLlmAutoMap() {
   const button = document.querySelector("#bulkImportLlmAutoMapBtn");
   const noticeEl = document.querySelector("#bulkImportLlmNotice");
   if (!bulkImportPreview?.headers?.length) return;
+  const requestSession = bulkImportSession;
+  const inputRevision = bulkImportInputRevision;
+  const context = globalThis.docomatorCaptureSpaceContext();
   if (button) button.disabled = true;
   try {
     const spaceId = bulkImportCurrentSpaceId();
@@ -669,6 +702,8 @@ async function triggerBulkImportLlmAutoMap() {
     });
 
     const payload = await response.json();
+    if (requestSession !== bulkImportSession || inputRevision !== bulkImportInputRevision || !context.isCurrent()) return;
+    if (!response.ok) throw bulkImportResponseError(payload, response, "Не удалось подобрать сопоставление.");
     const mappings = payload?.data?.mappings || [];
 
     if (mappings.length > 0) {
@@ -678,7 +713,7 @@ async function triggerBulkImportLlmAutoMap() {
         const row = [...allRows].find((r) => r.dataset.column === m.column);
         if (!row) continue;
         const select = row.querySelector("[data-bulk-mapping-mode]");
-        if (select && m.propertyKey) {
+        if (select && bulkImportPersonProperties().some((property) => property.key === m.propertyKey)) {
           select.value = `existing:${m.propertyKey}`;
           appliedCount += 1;
           const confEl = row.querySelector(".bulk-import-confidence");
@@ -690,6 +725,7 @@ async function triggerBulkImportLlmAutoMap() {
         }
       }
       updateBulkImportMappingVisibility();
+      if (appliedCount > 0) invalidateBulkImportPlan();
 
       if (noticeEl) {
         noticeEl.hidden = false;
@@ -704,6 +740,7 @@ async function triggerBulkImportLlmAutoMap() {
       }
     }
   } catch (err) {
+    if (requestSession !== bulkImportSession || !context.isCurrent()) return;
     if (noticeEl) {
       noticeEl.hidden = false;
       noticeEl.className = "bulk-import-notice is-warning";
@@ -726,6 +763,7 @@ function bulkImportRequestBody() {
     displayNameColumn: document.querySelector("#bulkImportDisplayNameColumn")?.value || "",
     headers: bulkImportPreview.headers,
     rows,
+    cellCorrections: [...bulkImportCellCorrections.values()],
     sourceRowNumbers:
       bulkImportPreview?.sourceRowNumbers ?? rows.map((_row, index) => index + 2),
     mappings: collectBulkImportMappings(),
@@ -747,6 +785,31 @@ function bulkImportRequestBody() {
       ? { name: document.querySelector("#bulkImportGroupName")?.value.trim() || "Импорт" }
       : null
   };
+}
+
+function bulkImportSourceCellValue(rowNumber, column) {
+  const rows = bulkImportPreview?.rows || [];
+  const numbers = bulkImportPreview?.sourceRowNumbers || rows.map((_row, index) => index + 2);
+  const index = numbers.indexOf(rowNumber);
+  return index < 0 || !bulkImportPreview?.headers?.includes(column) ? null : String(rows[index]?.[column] ?? "");
+}
+
+function bulkImportCorrectedCellValue(rowNumber, column) {
+  return bulkImportCellCorrections.get(JSON.stringify([rowNumber, column]))?.value ?? bulkImportSourceCellValue(rowNumber, column);
+}
+
+function refreshBulkImportCorrectionCells() {
+  for (const row of document.querySelectorAll("[data-source-row-number]")) {
+    const rowNumber = Number(row.dataset.sourceRowNumber);
+    for (const cell of row.querySelectorAll("[data-source-column]")) {
+      const column = cell.dataset.sourceColumn;
+      const value = bulkImportCorrectedCellValue(rowNumber, column);
+      if (value !== null) cell.textContent = value;
+      const corrected = bulkImportCellCorrections.has(JSON.stringify([rowNumber, column]));
+      cell.classList.toggle("is-corrected", corrected);
+      cell.title = corrected ? "Исправлено для импорта; исходный файл сохранён" : "";
+    }
+  }
 }
 
 function bulkImportPropertyOptions(selectedKey = "") {
@@ -844,71 +907,13 @@ function createBulkImportPanel() {
 
 
 async function previewBulkImportFile() {
-  if (bulkImportBusy) return;
   const file = document.querySelector("#bulkImportFile")?.files?.[0];
-  const previousPreview = bulkImportPreview;
-  const previousSpaceId = bulkImportSpaceId;
-  const message = document.querySelector("#bulkImportMessage");
-  const button = document.querySelector("#bulkImportPreviewButton");
-  if (!file || !message || !button) {
+  if (!file) {
+    const message = document.querySelector("#bulkImportMessage");
     if (message) message.textContent = "Выберите файл CSV или XLSX.";
     return;
   }
-  const context = globalThis.docomatorCaptureSpaceContext();
-  const spaceId = context.spaceId;
-  if (!spaceId) {
-    message.textContent = "Сначала выберите раздел сотрудников.";
-    return;
-  }
-  const requestSession = bulkImportSession + 1;
-  bulkImportSession = requestSession;
-  bulkImportSpaceId = spaceId;
-  bulkImportPlanSpaceId = null;
-  bulkImportBusy = true;
-  bulkImportPlan = null;
-  button.disabled = true;
-  message.className = "bulk-import-message is-loading";
-  message.textContent = "Читаем файл и показываем первые строки…";
-  try {
-    await loadBulkImportPropertyDefinitions();
-    if (requestSession !== bulkImportSession || !context.isCurrent()) return;
-    const response = await fetch(
-      `/api/v1/spaces/${encodeURIComponent(spaceId)}/data-import/preview?fileName=${encodeURIComponent(file.name)}`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/octet-stream", accept: "application/json" },
-        body: file
-      }
-    );
-    const body = await response.json();
-    if (
-      requestSession !== bulkImportSession ||
-      !bulkImportSpaceMatches(spaceId)
-    ) {
-      return;
-    }
-    if (!response.ok) throw bulkImportResponseError(body, response, "Не удалось прочитать файл.");
-    bulkImportPreview = body.data;
-    message.className = "bulk-import-message is-success";
-    message.textContent = `Файл прочитан: ${body.data.rowCount} строк. Теперь проверьте назначение колонок.`;
-    renderBulkImportPreview(body.data);
-    setBulkImportStep(2);
-    document.querySelector("#bulkImportDisplayNameColumn")?.focus();
-  } catch (error) {
-    if (requestSession !== bulkImportSession || !context.isCurrent()) return;
-    bulkImportPreview = previousPreview;
-    bulkImportSpaceId = previousSpaceId;
-    message.className = "bulk-import-message is-error";
-    message.textContent = error instanceof Error ? error.message : "Не удалось прочитать файл.";
-    if (typeof showBulkImportOperationIssue === "function") {
-      showBulkImportOperationIssue(error);
-    }
-  } finally {
-    if (requestSession === bulkImportSession) {
-      bulkImportBusy = false;
-      button.disabled = false;
-    }
-  }
+  return previewBulkImportBytes(file.name, file, "file");
 }
 
 
@@ -916,15 +921,20 @@ function rebuildBulkImportMappings() {
   if (!bulkImportPreview) return;
   const root = document.querySelector("#bulkImportMappings");
   if (!root) return;
-  const identityColumn = document.querySelector("#bulkImportIdentityColumn")?.value || bulkImportPreview.headers[0];
-  const displayNameColumn = document.querySelector("#bulkImportDisplayNameColumn")?.value || bulkImportPreview.headers[0];
-  root.innerHTML = bulkImportPreview.headers
-    .map((header, index) => bulkImportMappingRow(header, index, identityColumn, displayNameColumn))
-    .join("");
-  updateBulkImportMappingVisibility();
+  // A different name/key column does not invalidate the user's independent mappings.
+  // Keep every control (including drafts, enum choices and sensitivity) in place.
+  const identityColumn = document.querySelector("#bulkImportIdentityColumn")?.value || "";
+  const displayNameColumn = document.querySelector("#bulkImportDisplayNameColumn")?.value || "";
+  for (const row of root.querySelectorAll("[data-bulk-mapping-row]")) {
+    const note = row.querySelector(".bulk-import-column-name > small");
+    if (note) note.textContent = row.dataset.column === displayNameColumn
+      ? "Используется как имя человека"
+      : row.dataset.column === identityColumn ? "Используется при повторных импортах" : "Поле данных";
+  }
 }
 
 function invalidateBulkImportPlan() {
+  bulkImportInputRevision += 1;
   bulkImportPlan = null;
   bulkImportPlanSpaceId = null;
   const root = document.querySelector("#bulkImportPlan");
@@ -937,6 +947,9 @@ function invalidateBulkImportPlan() {
 }
 
 function handleBulkImportFieldChange(event) {
+  // A cell correction is a draft until the user applies it. Invalidating here
+  // would remove the repair button on blur before its click can be handled.
+  if (event.target.matches("[data-bulk-cell-value]")) return;
   if (event.target.matches("[data-bulk-mapping-mode], [data-bulk-value-type], #bulkImportCreateGroup")) {
     updateBulkImportMappingVisibility();
   }
@@ -973,8 +986,9 @@ function renderBulkImportPlan(plan) {
       <div><span>Без изменений</span><strong>${plan.unchangedCount}</strong></div>
       <div><span>С ошибками</span><strong>${plan.failedCount}</strong></div>
     </div>
+    ${bulkImportCellCorrections.size ? `<div class="bulk-import-paste-actions"><span>Исправлено ячеек: ${bulkImportCellCorrections.size}. Исходная таблица сохранена.</span><button class="secondary-button" type="button" data-bulk-reset-corrections>Отменить исправления</button></div>` : ""}
     ${renderBulkImportErrors(plan.errors)}
-    <p class="bulk-import-safety-note">Пустые ячейки будут пропущены: существующие сведения останутся на месте.</p>`;
+    <p class="bulk-import-safety-note">Пустые ячейки будут пропущены: существующие сведения останутся на месте.${plan.skippedCount ? ` Пустые строки и точные повторы: ${plan.skippedCount}.` : ""}</p>`;
   const planButton = document.querySelector("#bulkImportPlanButton");
   if (planButton) planButton.hidden = true;
   document.querySelector("#bulkImportExecute")?.remove();
@@ -1002,6 +1016,7 @@ async function planBulkImport() {
     return;
   }
   const requestSession = bulkImportSession;
+  const inputRevision = bulkImportInputRevision;
   bulkImportBusy = true;
   button.disabled = true;
   message.className = "bulk-import-message is-loading";
@@ -1012,7 +1027,7 @@ async function planBulkImport() {
       { method: "POST", body: JSON.stringify(bulkImportRequestBody()) }
     );
     if (
-      requestSession !== bulkImportSession ||
+      requestSession !== bulkImportSession || inputRevision !== bulkImportInputRevision ||
       !bulkImportSpaceMatches(spaceId)
     ) {
       return;
@@ -1027,7 +1042,7 @@ async function planBulkImport() {
     setBulkImportStep(3);
     document.querySelector("#bulkImportExecute")?.focus();
   } catch (error) {
-    if (requestSession !== bulkImportSession) return;
+    if (requestSession !== bulkImportSession || inputRevision !== bulkImportInputRevision) return;
     bulkImportPlan = null;
     bulkImportPlanSpaceId = null;
     message.className = "bulk-import-message is-error";
@@ -1097,6 +1112,19 @@ async function executeBulkImport() {
 function renderBulkImportResult(result) {
   const root = document.querySelector("#bulkImportPreview");
   if (!root) return;
+  if (result.failedCount > 0 && root.querySelector(".bulk-import-config")) {
+    const plan = root.querySelector("#bulkImportPlan");
+    if (plan) plan.innerHTML = `<section class="bulk-import-finished"><h3>Корректные строки сохранены</h3><p>Добавлено: ${result.createdCount}. Обновлено: ${result.updatedCount}. Без изменений: ${result.unchangedCount}.</p><p>Исправьте оставшиеся ошибки и повторите проверку. Сохранённые строки не продублируются; файл и сопоставления сохранены.</p>${renderBulkImportErrors(result.errors)}</section>`;
+    bulkImportPlan = null;
+    bulkImportPlanSpaceId = null;
+    root.querySelector("#bulkImportExecute")?.remove();
+    const planButton = root.querySelector("#bulkImportPlanButton");
+    if (planButton) {
+      planButton.hidden = false;
+      planButton.textContent = "Проверить после исправления";
+    }
+    return;
+  }
   root.innerHTML = `
     <section class="bulk-import-finished">
       <p class="eyebrow">Готово</p><h3>Список сотрудников обработан</h3>
@@ -1106,6 +1134,7 @@ function renderBulkImportResult(result) {
         <div><span>Без изменений</span><strong>${result.unchangedCount}</strong></div>
         <div><span>С ошибками</span><strong>${result.failedCount}</strong></div>
       </div>
+      ${result.skippedCount ? `<p>Пропущены пустые строки и точные повторы: ${result.skippedCount}.</p>` : ""}
       ${result.groupName ? `<p>Группа «${escapeHtml(result.groupName)}» готова для выбора при создании документов.</p>` : ""}
       ${renderBulkImportErrors(result.errors)}
       <button class="secondary-button" id="bulkImportAnother" type="button">Импортировать другой файл</button>

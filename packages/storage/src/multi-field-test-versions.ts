@@ -335,6 +335,38 @@ function fieldsForVersion(
   return rows.map(mapField);
 }
 
+function sampleMetadata(fields: readonly RecordMultiFieldTestValueInput[]): JsonValue {
+  const ordered = [...fields].sort((left, right) => left.fieldId.localeCompare(right.fieldId, "en"));
+  const contracts = ordered.map((field) => ({
+    fieldId: field.fieldId,
+    fieldKey: field.fieldKey,
+    fieldLabel: field.fieldLabel,
+    valueType: field.valueType,
+    required: field.required,
+    binding: field.binding,
+    formatter: field.formatter ?? { version: 1, kind: "legacy" },
+    technicalBinding: field.technicalBinding
+  }));
+  return toJsonValue({
+    version: 2,
+    byFieldId: Object.fromEntries(ordered.map((field) => [field.fieldId, field.sampleValue])),
+    fieldContractSha256: createHash("sha256").update(stringifyJson(contracts)).digest("hex")
+  });
+}
+
+function readSampleMetadata(serialized: string, fields: readonly MultiFieldTestValueRecord[]): JsonValue {
+  const expected = sampleMetadata(fields);
+  const stored = stringifyJson(parseJson(serialized));
+  if (stored === stringifyJson(expected)) return expected;
+  // Old immutable versions indexed samples by the unique source key. Resolve
+  // those keys through their saved placements, never through the current draft.
+  if (new Set(fields.map((field) => field.fieldKey)).size === fields.length) {
+    const legacy = Object.fromEntries(fields.map((field) => [field.fieldKey, field.sampleValue]));
+    if (stored === stringifyJson(legacy)) return expected;
+  }
+  throw new MultiFieldTestVersionValidationError("Stored sample metadata does not match its tested field placements");
+}
+
 function mapVersion(
   connection: SqliteExecutor,
   row: VersionRow
@@ -358,7 +390,7 @@ function mapVersion(
     trialFileId: row.trial_file_id,
     compiledSha256: row.compiled_sha256,
     trialSha256: row.trial_sha256,
-    sampleValues: parseJson(row.sample_values_json),
+    sampleValues: readSampleMetadata(row.sample_values_json, fields),
     verification: parseJson(row.verification_json),
     fieldCount: Number(row.field_count),
     repeatContract:
@@ -606,20 +638,13 @@ function normalizeFields(
     };
   });
   const ids = new Set<string>();
-  const keys = new Set<string>();
   for (const field of normalized) {
     if (ids.has(field.fieldId)) {
       throw new MultiFieldTestVersionValidationError(
         `Duplicate fieldId in multi-field version: ${field.fieldId}`
       );
     }
-    if (keys.has(field.fieldKey)) {
-      throw new MultiFieldTestVersionValidationError(
-        `Duplicate fieldKey in multi-field version: ${field.fieldKey}`
-      );
-    }
     ids.add(field.fieldId);
-    keys.add(field.fieldKey);
   }
   return normalized.sort(
     (left, right) =>
@@ -655,9 +680,7 @@ export class MultiFieldTestVersionRegistry {
       input.repeatContract === undefined
         ? null
         : toJsonValue(input.repeatContract);
-    const sampleValues = toJsonValue(
-      Object.fromEntries(fields.map((field) => [field.fieldKey, field.sampleValue]))
-    );
+    const sampleValues = sampleMetadata(fields);
     const sampleValuesJson = stringifyJson(sampleValues);
     const compiledBuffer = Buffer.from(input.compiledBuffer);
     const trialBuffer = Buffer.from(input.trialBuffer);
@@ -737,15 +760,16 @@ export class MultiFieldTestVersionRegistry {
           WHERE draft_id = ?
             AND compiled_sha256 = ?
             AND trial_sha256 = ?
-            AND sample_values_json = ?
         `)
-        .get(
+        .all(
           draftId,
           compiledStored.sha256,
-          trialStored.sha256,
-          sampleValuesJson
-        ) as VersionRow | undefined;
-      if (existing !== undefined) return mapVersion(connection, existing);
+          trialStored.sha256
+        ) as unknown as VersionRow[];
+      for (const row of existing) {
+        const version = mapVersion(connection, row);
+        if (stringifyJson(version.sampleValues) === sampleValuesJson) return version;
+      }
 
       const mediaType =
         format === "docx"

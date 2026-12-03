@@ -271,7 +271,7 @@ function normalizeRows(
     if (row === null || typeof row !== "object" || Array.isArray(row)) {
       throw new DataImportValidationError(`Строка ${rowIndex + 2} имеет неверный формат.`);
     }
-    const result: Record<string, string> = {};
+    const result: Record<string, string> = Object.create(null) as Record<string, string>;
     for (const header of headers) {
       const raw = row[header] ?? "";
       const value = String(raw).normalize("NFKC").trim();
@@ -698,7 +698,6 @@ export class DataImportRegistry {
       definitions.set(created.key, created);
     }
 
-    const mappingKeys = new Set<string>();
     const preparedMappings: PreparedMapping[] = [];
     for (const mappingInput of input.mappings) {
       const column = requiredText(mappingInput.column, "mapping.column", 300);
@@ -747,12 +746,6 @@ export class DataImportRegistry {
       } else {
         propertyKey = stableKey(mappingInput.propertyKey, "mapping.propertyKey");
       }
-      if (mappingKeys.has(propertyKey)) {
-        throw new DataImportValidationError(
-          `Свойство «${propertyKey}» сопоставлено более одного раза.`
-        );
-      }
-      mappingKeys.add(propertyKey);
       property ??= definitions.get(propertyKey);
       if (property === undefined) {
         if (!mappingInput.createIfMissing) {
@@ -814,7 +807,7 @@ export class DataImportRegistry {
       });
     }
 
-    const seenExternalKeys = new Set<string>();
+    const seenExternalKeys = new Map<string, PreparedRow>();
     const preparedRows: PreparedRow[] = [];
     const errors: DataImportRowError[] = [];
     let skippedCount = 0;
@@ -847,20 +840,7 @@ export class DataImportRegistry {
       const lookupKey = identityCaseInsensitive
         ? caseInsensitiveImportKey(externalKey)
         : externalKey;
-      if (seenExternalKeys.has(lookupKey)) {
-        errors.push(
-          dataImportRowIssue({
-            rowNumber,
-            externalKey,
-            code: "duplicate_identity",
-            column: identityColumn,
-            rawValue: externalKey,
-            message: `Значение «${externalKey}» в колонке «${identityColumn}» повторяется внутри файла с учётом выбранной нормализации.`
-          })
-        );
-        return;
-      }
-      seenExternalKeys.add(lookupKey);
+
 
       let displayName: string;
       try {
@@ -894,16 +874,30 @@ export class DataImportRegistry {
             );
           }
           if (raw.length === 0) continue;
+          const converted = convertValue(
+            mapping.property,
+            raw,
+            mapping.caseInsensitive,
+            mapping.column
+          );
+          const prior = values.find((value) => value.property.key === mapping.property.key);
+          if (prior !== undefined) {
+            if (!equalImportValues(prior.value, converted, prior.caseInsensitive && mapping.caseInsensitive)) {
+              throw new DataImportCellError(
+                "conflicting_property_value",
+                `Колонки «${prior.column}» и «${mapping.column}» содержат разные значения поля «${mapping.property.label}»: «${prior.rawValue}» и «${raw}».`,
+                mapping.column,
+                mapping.property.key,
+                raw
+              );
+            }
+            continue;
+          }
           values.push({
             column: mapping.column,
             rawValue: raw,
             property: mapping.property,
-            value: convertValue(
-              mapping.property,
-              raw,
-              mapping.caseInsensitive,
-              mapping.column
-            ),
+            value: converted,
             caseInsensitive: mapping.caseInsensitive
           });
         } catch (error) {
@@ -941,13 +935,27 @@ export class DataImportRegistry {
         }
       }
 
-      preparedRows.push({
-        rowNumber,
-        externalKey,
-        lookupKey,
-        displayName,
-        values
-      });
+      const preparedRow = { rowNumber, externalKey, lookupKey, displayName, values };
+      const priorRow = seenExternalKeys.get(lookupKey);
+      if (priorRow !== undefined) {
+        const same = priorRow.displayName === displayName && priorRow.values.length === values.length &&
+          values.every((item) => {
+            const prior = priorRow.values.find((candidate) => candidate.property.key === item.property.key);
+            return prior !== undefined && equalImportValues(prior.value, item.value, prior.caseInsensitive && item.caseInsensitive);
+          });
+        if (same) skippedCount += 1;
+        else errors.push(dataImportRowIssue({
+          rowNumber,
+          externalKey,
+          code: "duplicate_identity",
+          column: identityColumn,
+          rawValue: externalKey,
+          message: `Ключ «${externalKey}» повторяет строку ${priorRow.rowNumber}, но данные различаются. Проверьте, один это человек или разные.`
+        }));
+        return;
+      }
+      seenExternalKeys.set(lookupKey, preparedRow);
+      preparedRows.push(preparedRow);
     });
 
     const groupInput = input.group;

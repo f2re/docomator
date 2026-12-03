@@ -34,6 +34,9 @@
         const btn = hint.querySelector("#bulkImportLlmDiagnoseBtn");
         const resEl = hint.querySelector("#bulkImportLlmDiagnosticResult");
         if (btn) btn.disabled = true;
+        const requestSession = bulkImportSession;
+        const inputRevision = bulkImportInputRevision;
+        const context = globalThis.docomatorCaptureSpaceContext();
         try {
           const spaceId =
             typeof bulkImportCurrentSpaceId === "function"
@@ -69,6 +72,8 @@
           );
 
           const payload = await response.json();
+          if (requestSession !== bulkImportSession || inputRevision !== bulkImportInputRevision || !context.isCurrent()) return;
+          if (!response.ok) throw bulkImportResponseError(payload, response, "Не удалось разобрать ошибку.");
           const diagnosis = payload?.data;
           if (resEl && diagnosis) {
             resEl.hidden = false;
@@ -86,25 +91,31 @@
 
             if (hasMappingsFix) {
               resEl.querySelector("#bulkImportApplyLlmFixBtn")?.addEventListener("click", () => {
+                if (requestSession !== bulkImportSession || inputRevision !== bulkImportInputRevision || !context.isCurrent()) return;
                 const mappings = autoFix.columnMappings || {};
                 const allRows = document.querySelectorAll("[data-bulk-mapping-row]");
+                let appliedCount = 0;
                 for (const [col, targetProp] of Object.entries(mappings)) {
+                  if (!bulkImportPersonProperties().some((property) => property.key === targetProp)) continue;
                   const targetRow = [...allRows].find((r) => r.dataset.column === col);
                   if (targetRow) {
                     const select = targetRow.querySelector("[data-bulk-mapping-mode]");
                     if (select) {
-                      select.value = targetProp ? `existing:${targetProp}` : "skip";
+                      select.value = `existing:${targetProp}`;
+                      appliedCount += 1;
                     }
                   }
                 }
                 if (typeof updateBulkImportMappingVisibility === "function") {
                   updateBulkImportMappingVisibility();
                 }
-                resEl.insertAdjacentHTML("beforeend", '<p class="bulk-import-confidence is-ready">Исправление применено к таблице сопоставления.</p>');
+                if (appliedCount > 0) invalidateBulkImportPlan();
+                resEl.insertAdjacentHTML("beforeend", `<p class="bulk-import-confidence is-ready">Изменено сопоставлений: ${appliedCount}. Выполните проверку перед импортом.</p>`);
               });
             }
           }
         } catch (diagError) {
+          if (requestSession !== bulkImportSession || !context.isCurrent()) return;
           if (resEl) {
             resEl.hidden = false;
             resEl.className = "bulk-import-llm-diagnostic";
@@ -468,6 +479,8 @@
           : `<small class="bulk-import-error-value"><strong>Значение:</strong> «${escapeHtml(
               rawValue
             )}»</small>`;
+      const cellValue = rowNumber && column ? bulkImportCorrectedCellValue(rowNumber, column) : null;
+      const correction = cellValue === null ? "" : `<div class="bulk-import-cell-repair" data-bulk-cell-repair><label class="generation-field"><span>Исправить значение в строке ${rowNumber}</span><textarea data-bulk-cell-value maxlength="20000" rows="2" aria-label="${escapeHtml(`Строка ${rowNumber}, ${column}: новое значение`)}">${escapeHtml(cellValue)}</textarea></label><button class="secondary-button" type="button" data-bulk-apply-cell="${escapeHtml(column)}" data-bulk-cell-row="${rowNumber}">Применить и проверить</button></div>`;
       return `<article class="bulk-import-error-card"${
         column ? ` data-error-column="${escapeHtml(column)}"` : ""
       }>
@@ -476,7 +489,7 @@
       )}</p>${raw}<small><strong>Что сделать:</strong> ${escapeHtml(
         bulkImportControllerErrorHint(error)
       )}</small></div>
-      ${action}
+      <div class="bulk-import-error-actions">${action}${correction}</div>
     </article>`;
     });
     const omitted =
@@ -563,6 +576,30 @@
       bulkImportControllerShowOperationIssue;
 
     panel.addEventListener("click", (event) => {
+      const correctionButton = event.target.closest?.("[data-bulk-apply-cell]");
+      if (correctionButton) {
+        if (bulkImportBusy || !bulkImportSpaceMatches(bulkImportSpaceId)) return;
+        const column = correctionButton.dataset.bulkApplyCell || "";
+        const rowNumber = Number(correctionButton.dataset.bulkCellRow);
+        const sourceValue = bulkImportSourceCellValue(rowNumber, column);
+        const input = correctionButton.closest("[data-bulk-cell-repair]")?.querySelector("[data-bulk-cell-value]");
+        if (sourceValue === null || !input) return;
+        const key = JSON.stringify([rowNumber, column]);
+        if (input.value === sourceValue) bulkImportCellCorrections.delete(key);
+        else bulkImportCellCorrections.set(key, { rowNumber, column, value: input.value });
+        invalidateBulkImportPlan();
+        refreshBulkImportCorrectionCells();
+        void planBulkImport();
+        return;
+      }
+      if (event.target.closest?.("[data-bulk-reset-corrections]")) {
+        if (bulkImportBusy) return;
+        bulkImportCellCorrections.clear();
+        invalidateBulkImportPlan();
+        refreshBulkImportCorrectionCells();
+        void planBulkImport();
+        return;
+      }
       const button = event.target.closest?.("[data-bulk-fix-column]");
       if (!button) return;
       const column = button.dataset.bulkFixColumn || "";

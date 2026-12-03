@@ -307,6 +307,28 @@ async function xlsxDefinitions() {
   return { source, structure, fields };
 }
 
+for (const format of ["docx", "xlsx"] as const) {
+  test(`${format}: one property renders in two independent placements with different cases`, async () => {
+    const input = format === "docx" ? await docxDefinitions() : await xlsxDefinitions();
+    const fields = input.fields.map((field) => ({ ...field, key: "person.recipient" }));
+    const compiled = await compileScalarFields({ source: input.source, fileName: `Письмо.${format}`, expectedSourceSha256: input.structure.sourceSha256, expectedStructureSha256: input.structure.structureSha256, fields });
+    const byId = new Map(compiled.fields.map((field) => [field.fieldId, field]));
+    const rendered = await renderScalarValues({ compiled: compiled.output, fields: fields.map((field, index) => ({
+      fieldId: field.id, fieldKey: field.key, fieldBinding: field.binding, technicalBinding: byId.get(field.id)!.technicalBinding,
+      valueType: "string" as const, value: "Иванов Иван", formatter: {
+        version: 2, kind: "person-name.ru", sourceOrder: "family-given-patronymic", pattern: "{Фамилия} {Имя}", grammaticalCase: index === 0 ? "nominative" : "dative", gender: "auto", familyNameRule: "auto"
+      }
+    })) });
+    assert.equal(rendered.verification.checkedFields, 2);
+    assert.deepEqual(new Set(rendered.fields.map((field) => field.readBackValue)), new Set(["Иванов Иван", "Иванову Ивану"]));
+    assert.equal(new Set(compiled.fields.map((field) => field.technicalBinding.identifier)).size, 2);
+    if (format === "xlsx") {
+      assert.equal(verifyXlsxMetadata(await readOoxmlPackage(compiled.output), { definedNames: "present" }).length, 2);
+      assert.equal(verifyXlsxMetadata(await readOoxmlPackage(rendered.output), { definedNames: "present" }).length, 2);
+    }
+  });
+}
+
 test("DOCX compilation is deterministic for multiple fields regardless of input order", async () => {
   const input = await docxDefinitions();
   const first = await compileScalarFields({

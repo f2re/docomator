@@ -227,6 +227,46 @@ test("API creates a draft from quarantined bytes and saves a verified field", as
   }
 });
 
+test("API creates and edits versioned FIO cases, rejects invalid rules and preserves choices after errors", async () => {
+  const { app, dataDir } = await testApp();
+  try {
+    const source = await quarantineSource(app);
+    const response = await app.inject({ method: "POST", url: `/api/v1/spaces/${DEFAULT_SPACE_ID}/document-sources/${source.id}/draft`, payload: { title: "Склонение ФИО" } });
+    assert.equal(response.statusCode, 201, response.body);
+    const draft = response.json().data as { id: string; structure: { elements: Array<{ id: string; kind: string }> } };
+    const elementId = draft.structure.elements.find(element => element.kind === "paragraph")?.id;
+    assert.ok(elementId);
+    const url = `/api/v1/spaces/${DEFAULT_SPACE_ID}/template-drafts/${draft.id}/fields`;
+    const personName = { sourceOrder: "family-given", pattern: "{Фамилия} {Имя}", grammaticalCase: "dative", gender: "auto", familyNameRule: "auto" };
+    const payload = { key: "recipient.full_name", label: "Кому", valueType: "string", required: true, elementId, personName };
+    for (const invalid of [{ grammaticalCase: "script" }, { gender: "unknown" }, { familyNameRule: "arbitrary" }]) {
+      const denied = await app.inject({ method: "POST", url, payload: { ...payload, personName: { ...personName, ...invalid } } });
+      assert.equal(denied.statusCode, 400, denied.body);
+    }
+    const created = await app.inject({ method: "POST", url, payload });
+    assert.equal(created.statusCode, 201, created.body);
+    const field = created.json().data.field as { id: string; formatter: unknown };
+    assert.deepEqual(field.formatter, { version: 2, kind: "person-name.ru", ...personName });
+    const updatedOptions = { ...personName, grammaticalCase: "instrumental", gender: "male", familyNameRule: "noun" };
+    const { elementId: _elementId, ...update } = payload;
+    const updated = await app.inject({ method: "PUT", url: `${url}/${field.id}`, payload: { ...update, personName: updatedOptions } });
+    assert.equal(updated.statusCode, 200, updated.body);
+    assert.deepEqual(updated.json().data.field.formatter, { version: 2, kind: "person-name.ru", ...updatedOptions });
+    const invalidEdit = await app.inject({ method: "PUT", url: `${url}/${field.id}`, payload: { ...update, personName: { ...updatedOptions, grammaticalCase: "bad" } } });
+    assert.equal(invalidEdit.statusCode, 400, invalidEdit.body);
+    const { personName: _personName, ...rename } = update;
+    const renamed = await app.inject({ method: "PUT", url: `${url}/${field.id}`, payload: { ...rename, label: "С кем" } });
+    assert.equal(renamed.statusCode, 200, renamed.body);
+    assert.deepEqual(renamed.json().data.field.formatter, updated.json().data.field.formatter);
+    const retained = await app.inject({ method: "GET", url: `/api/v1/spaces/${DEFAULT_SPACE_ID}/template-drafts/${draft.id}` });
+    assert.equal(retained.json().data.fields.length, 1);
+    assert.deepEqual(retained.json().data.fields[0].formatter, updated.json().data.field.formatter);
+  } finally {
+    await app.close();
+    await fsPromises.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("API stores a verified DOCX text range without changing Document IR", async () => {
   const { app, dataDir } = await testApp();
   try {

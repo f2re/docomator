@@ -12,6 +12,7 @@ import {
 import { ContentAddressedObjectStore } from "./object-store.js";
 import { DEFAULT_SPACE_ID, SpaceRegistry } from "./spaces.js";
 import { TemplateDraftRegistry } from "./template-drafts.js";
+import { TemplateDraftFieldEditor } from "./template-draft-field-editor.js";
 import { createMigratedTestStore } from "./test-helpers.js";
 
 const NOW = "2026-07-13T05:00:00.000Z";
@@ -200,6 +201,23 @@ function xlsxRepeatTechnicalIdentifier(binding: {
     .toUpperCase()}`;
 }
 
+test("same visible sample keeps a changed placement formatter as a new immutable version", async () => {
+  const setup = await setupFixture();
+  try {
+    const originalFields = values(setup);
+    const input = { spaceId: DEFAULT_SPACE_ID, draftId: setup.draft.id, format: "docx" as const, compiledBuffer: Buffer.from("same-compiled"), trialBuffer: Buffer.from("same-trial"), fields: originalFields, verification: { matched: true } };
+    const first = await setup.versions.recordTestedVersion(input, context("contract-first"));
+    const formatter = { version: 1, kind: "legacy" };
+    new TemplateDraftFieldEditor(setup.fixture.store).update(DEFAULT_SPACE_ID, setup.draft.id, setup.name.id, { key: setup.name.key, label: setup.name.label, valueType: setup.name.valueType, required: setup.name.required, formatter }, context("contract-change"));
+    const secondInput = { ...input, fields: originalFields.map((field) => field.fieldId === setup.name.id ? { ...field, formatter } : field) };
+    const second = await setup.versions.recordTestedVersion(secondInput, context("contract-second"));
+    assert.notEqual(first.id, second.id);
+    assert.deepEqual(first.fields.find((field) => field.fieldId === setup.name.id)?.formatter, { version: 1, kind: "identity" });
+    assert.deepEqual(second.fields.find((field) => field.fieldId === setup.name.id)?.formatter, formatter);
+    assert.equal((await setup.versions.recordTestedVersion(secondInput, context("contract-retry"))).id, second.id);
+  } finally { setup.fixture.cleanup(); }
+});
+
 test("multi-field version stores ordered field rows, files, audit and event", async () => {
   const setup = await setupFixture();
   try {
@@ -227,10 +245,13 @@ test("multi-field version stores ordered field rows, files, audit and event", as
       first.fields.map((field) => field.fieldKey),
       ["recipient.full_name", "recipient.position"]
     );
-    assert.deepEqual(first.sampleValues, {
-      "recipient.full_name": "Иванов Иван Иванович",
-      "recipient.position": "Ведущий инженер"
+    const sampleMetadata = first.sampleValues as { version: number; byFieldId: Record<string, unknown>; fieldContractSha256: string };
+    assert.equal(sampleMetadata.version, 2);
+    assert.deepEqual(sampleMetadata.byFieldId, {
+      [setup.name.id]: "Иванов Иван Иванович",
+      [setup.position.id]: "Ведущий инженер"
     });
+    assert.match(sampleMetadata.fieldContractSha256, /^[a-f0-9]{64}$/u);
     assert.deepEqual(first.fields[0]?.formatter, {
       version: 1,
       kind: "identity"

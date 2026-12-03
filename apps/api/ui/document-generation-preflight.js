@@ -1,11 +1,40 @@
 let generationPreparedRun = null;
 let generationPreflightForm = null;
+let generationPreflightRevision = 0;
+let generationPreflightRequestVersion = 0;
+let generationPreflightOperation = null;
+
+function invalidateGenerationPreflightContext(resetForm = true) {
+  generationPreflightRevision += 1;
+  generationPreflightRequestVersion += 1;
+  generationPreflightOperation = null;
+  generationPreparedRun = null;
+  if (resetForm) generationPreflightForm = null;
+  generationBusy = false;
+  if (typeof generationInvalidateCorrections === "function") generationInvalidateCorrections();
+}
+
+function beginGenerationPreflightOperation(context) {
+  const operation = { context, revision: generationPreflightRevision };
+  generationPreflightOperation = operation;
+  generationBusy = true;
+  return operation;
+}
+
+function generationPreflightOperationCurrent(operation) {
+  return generationPreflightOperation === operation &&
+    operation.revision === generationPreflightRevision && operation.context.isCurrent();
+}
 
 function generationPreflightMemberMessage(member) {
   return member.missingRequired
     .map((field) => field.label)
     .filter(Boolean)
     .join(", ");
+}
+
+function generationPreflightInvalidMarkup(member) {
+  return (member.invalidValues || []).map((field) => `<p><strong>${generationEscape(field.label)}: «${generationEscape(String(field.rawValue ?? ""))}»</strong><br>${generationEscape(field.message)}</p>`).join("");
 }
 
 function renderGenerationPreflight(preflight) {
@@ -18,23 +47,23 @@ function renderGenerationPreflight(preflight) {
       ? `Можно сформировать документов: ${preflight.readyMemberCount}.`
       : preflight.missingMemberCount === 0
         ? "Сводный документ готов к запуску."
-        : "Сводный документ нельзя сформировать, пока обязательные значения заполнены не для всего выбранного состава.";
+        : "Сводный документ можно сформировать после исправления отмеченных значений и настроек.";
   holder.innerHTML = `
     <article class="generation-summary ${preflight.missingMemberCount === 0 ? "is-success" : "is-warning"}">
       <div>
-        <strong>${preflight.missingMemberCount === 0 ? "Данные готовы" : "Найдены незаполненные обязательные поля"}</strong>
+        <strong>${preflight.missingMemberCount === 0 ? "Данные готовы" : preflight.invalidValueCount > 0 ? "Нужно проверить значения и оформление" : "Найдены незаполненные обязательные поля"}</strong>
         <p>${generationEscape(readyText)}</p>
       </div>
     </article>
     <div class="generation-progress-grid">
       <div class="generation-progress-item"><span>Всего в составе</span><strong>${preflight.memberCount}</strong></div>
       <div class="generation-progress-item"><span>Полностью готовы</span><strong>${preflight.readyMemberCount}</strong></div>
-      <div class="generation-progress-item"><span>Требуют данных</span><strong>${preflight.missingMemberCount}</strong></div>
+      <div class="generation-progress-item"><span>Требуют проверки</span><strong>${preflight.missingMemberCount}</strong></div>
       <div class="generation-progress-item"><span>Пропущенных значений</span><strong>${preflight.missingValueCount}</strong></div>
     </div>
     ${missingMembers.length > 0 ? `
       <section class="generation-error-list">
-        <div><p class="eyebrow">Что заполнить</p></div>
+        <div><p class="eyebrow">Что исправить</p></div>
         ${missingMembers
           .slice(0, 100)
           .map(
@@ -42,19 +71,21 @@ function renderGenerationPreflight(preflight) {
               <article class="generation-error-item">
                 <div>
                   <strong>${member.position + 1}. ${generationEscape(member.displayName)}</strong>
-                  <span>Нет значений: ${generationEscape(generationPreflightMemberMessage(member))}</span>
+                  ${member.missingRequired.length ? `<span>Нет значений: ${generationEscape(generationPreflightMemberMessage(member))}</span>` : ""}
+                  ${generationPreflightInvalidMarkup(member)}
                 </div>
               </article>`
           )
           .join("")}
-        ${missingMembers.length > 100 ? `<div class="generation-history-empty">Показаны первые 100 записей. Всего требуют данных: ${missingMembers.length}.</div>` : ""}
+        ${missingMembers.length > 100 ? `<div class="generation-history-empty">Показаны первые 100 записей. Всего требуют проверки: ${missingMembers.length}.</div>` : ""}
       </section>` : ""}
+    ${preflight.invalidValueCount > 0 ? '<p>Исходные данные сохранены. Проверьте отмеченные значения; для неоднозначного ФИО уточните род или правило фамилии в шаблоне.</p><button class="secondary-button" type="button" data-view-target="templates">Проверить настройки шаблона</button>' : ""}
     <div class="generation-downloads">
       ${preflight.canStart && preflight.targetMode === "one_per_member" && preflight.missingMemberCount > 0 ? `<button class="primary-button" id="generationStartPrepared" type="button">Сформировать готовые документы (${preflight.readyMemberCount})</button>` : ""}
       ${preflight.canStart && preflight.missingMemberCount === 0 ? `<button class="primary-button" id="generationStartPrepared" type="button">Сформировать документы</button>` : ""}
       <button class="secondary-button" id="generationPreflightRefresh" type="button">Обновить проверку</button>
     </div>
-    ${preflight.targetMode === "one_per_member" && preflight.missingMemberCount > 0 ? `<div class="generation-state is-warning"><div><strong>Можно сформировать готовые документы</strong><p>Документы для полностью заполненных записей будут созданы. Остальные останутся в списке для исправления.</p></div></div>` : ""}`;
+    ${preflight.canStart && preflight.targetMode === "one_per_member" && preflight.missingMemberCount > 0 ? `<div class="generation-state is-warning"><div><strong>Можно сформировать готовые документы</strong><p>Документы для проверенных записей будут созданы. Остальные останутся в списке для исправления.</p></div></div>` : ""}`;
   const submit = document.querySelector("#generationSubmit");
   if (submit) submit.hidden = true;
   holder
@@ -66,19 +97,25 @@ function renderGenerationPreflight(preflight) {
 }
 
 async function inspectPreparedGeneration() {
-  if (!generationPreparedRun) return null;
+  const prepared = generationPreparedRun;
+  const context = globalThis.docomatorCaptureSpaceContext();
+  if (!prepared || prepared.spaceId !== context.spaceId || !context.isCurrent()) return null;
+  const revision = generationPreflightRevision;
+  const requestVersion = ++generationPreflightRequestVersion;
   const body = await generationFetchJson(
-    `/api/v1/spaces/${encodeURIComponent(generationPreparedRun.spaceId)}/document-jobs/preflight`,
+    context.endpoint("/document-jobs/preflight"),
     {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        activeReleaseId: generationPreparedRun.activeReleaseId,
-        snapshotId: generationPreparedRun.snapshotId
+        activeReleaseId: prepared.activeReleaseId,
+        snapshotId: prepared.snapshotId
       })
     }
   );
-  generationPreparedRun.preflight = body.data;
+  if (!context.isCurrent() || generationPreparedRun !== prepared ||
+      revision !== generationPreflightRevision || requestVersion !== generationPreflightRequestVersion) return null;
+  prepared.preflight = body.data;
   renderGenerationPreflight(body.data);
   return body.data;
 }
@@ -86,13 +123,16 @@ async function inspectPreparedGeneration() {
 async function refreshPreparedGenerationPreflight() {
   const holder = document.querySelector("#documentGenerationStatus");
   if (!generationPreparedRun || !holder || generationBusy) return;
-  generationBusy = true;
+  const context = globalThis.docomatorCaptureSpaceContext();
+  if (generationPreparedRun.spaceId !== context.spaceId || !context.isCurrent()) return;
+  const operation = beginGenerationPreflightOperation(context);
   holder.insertAdjacentHTML(
     "afterbegin",
     `<div class="generation-state is-pending" id="generationPreflightProgress" role="status"><div><strong>Проверяем актуальные значения</strong><p>Используем тот же выбранный состав и перечитываем актуальные значения.</p></div></div>`
   );
   try {
     const preflight = await inspectPreparedGeneration();
+    if (!generationPreflightOperationCurrent(operation) || !preflight) return;
     const message = document.querySelector("#generationFormMessage");
     if (preflight?.missingMemberCount === 0 && message) {
       message.className = "is-success";
@@ -100,29 +140,38 @@ async function refreshPreparedGenerationPreflight() {
         "Все обязательные данные заполнены. Проверьте итог и нажмите «Сформировать документы».";
     }
   } catch (error) {
+    if (!generationPreflightOperationCurrent(operation)) return;
     const message = document.querySelector("#generationFormMessage");
     if (message) {
       message.className = "is-error";
       message.textContent = "Проверку не удалось обновить. Подготовленный состав сохранён.";
     }
-    holder.innerHTML = `<div class="generation-state is-error"><span aria-hidden="true">⛔</span><div><strong>Проверку выполнить не удалось</strong><p>${generationEscape(error?.message || "Повторите действие.")}</p><p>Выбранный состав сохранён; повторная настройка не требуется.</p><button class="primary-button" id="generationPreflightRefreshRetry" type="button">Повторить проверку</button></div></div>`;
+    holder.querySelector("#generationPreflightRefreshFailure")?.remove();
+    holder.insertAdjacentHTML("afterbegin", `<div class="generation-state is-error" id="generationPreflightRefreshFailure"><span aria-hidden="true">⛔</span><div><strong>Проверку выполнить не удалось</strong><p>${generationEscape(error?.message || "Повторите действие.")}</p><p>Выбранный состав и введённые значения сохранены; повторная настройка не требуется.</p><button class="primary-button" id="generationPreflightRefreshRetry" type="button">Повторить проверку</button></div></div>`);
     holder
       .querySelector("#generationPreflightRefreshRetry")
       ?.addEventListener("click", refreshPreparedGenerationPreflight);
   } finally {
-    generationBusy = false;
-    document.querySelector("#generationPreflightProgress")?.remove();
+    if (generationPreflightOperation === operation) {
+      generationPreflightOperation = null;
+      generationBusy = false;
+      if (context.isCurrent()) holder.querySelector("#generationPreflightProgress")?.remove();
+    }
   }
 }
 
 async function startPreparedGeneration() {
   if (!generationPreparedRun || generationBusy) return;
+  const prepared = generationPreparedRun;
+  const context = globalThis.docomatorCaptureSpaceContext();
+  if (prepared.spaceId !== context.spaceId || !context.isCurrent()) return;
   const holder = document.querySelector("#documentGenerationStatus");
   const button = document.querySelector("#generationSubmit");
   const message = document.querySelector("#generationFormMessage");
   if (!holder) return;
   setGenerationStep(3);
-  generationBusy = true;
+  const operation = beginGenerationPreflightOperation(context);
+  let confirmedJobId = null;
   if (button) button.disabled = true;
   if (message) {
     message.className = "is-loading";
@@ -131,37 +180,49 @@ async function startPreparedGeneration() {
   holder.innerHTML = `<div class="generation-state is-pending" role="status"><div><strong>Начинаем формирование</strong><p>Шаблон и выбранный состав уже сохранены для этого выпуска.</p></div></div>`;
   try {
     const body = await generationFetchJson(
-      `/api/v1/spaces/${encodeURIComponent(generationPreparedRun.spaceId)}/document-jobs`,
+      context.endpoint("/document-jobs"),
       {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          activeReleaseId: generationPreparedRun.activeReleaseId,
-          snapshotId: generationPreparedRun.snapshotId,
-          idempotencyKey: generationPreparedRun.idempotencyKey
+          activeReleaseId: prepared.activeReleaseId,
+          snapshotId: prepared.snapshotId,
+          idempotencyKey: prepared.idempotencyKey
         })
       }
     );
+    if (!generationPreflightOperationCurrent(operation) || generationPreparedRun !== prepared) return;
     if (message) {
       message.className = "is-success";
       message.textContent = `Задание создано. Ожидается файлов: ${body.data.job.expectedCount}.`;
     }
     const jobId = body.data.job.id;
+    confirmedJobId = jobId;
     generationPreparedRun = null;
     generationAutoOpenJobId = jobId;
     await pollGenerationJob(jobId);
   } catch (error) {
+    if (!generationPreflightOperationCurrent(operation)) return;
+    if (confirmedJobId !== null) {
+      if (message) { message.className = "is-warning"; message.textContent = "Задание создано. Обновите его состояние или откройте историю выпусков."; }
+      holder.insertAdjacentHTML("afterbegin", '<div class="generation-state is-warning"><div><strong>Задание сохранено</strong><p>Не удалось обновить состояние. Готовые файлы и ход работы доступны в истории выпусков.</p><button class="secondary-button" id="generationConfirmedRefresh" type="button">Обновить состояние</button></div></div>');
+      holder.querySelector("#generationConfirmedRefresh")?.addEventListener("click", () => pollGenerationJob(confirmedJobId));
+      return;
+    }
     if (message) {
       message.className = "is-error";
-      message.textContent = "Задание не создано. Подготовленный состав сохранён на экране.";
+      message.textContent = "Запуск не подтверждён. Подготовленный состав сохранён на экране.";
     }
-    holder.innerHTML = `<div class="generation-state is-error"><span aria-hidden="true">⛔</span><div><strong>Запуск не выполнен</strong><p>${generationEscape(error?.message || "Повторите действие.")}</p><p>Подготовленный состав сохранён. Можно повторить запуск без новой настройки.</p>${error?.operationId ? `<small>Идентификатор операции: <code>${generationEscape(error.operationId)}</code>.</small>` : ""}<button class="primary-button" id="generationStartPreparedRetry" type="button">Повторить запуск</button></div></div>`;
+    holder.innerHTML = `<div class="generation-state is-error"><span aria-hidden="true">⛔</span><div><strong>Запуск не подтверждён</strong><p>${generationEscape(error?.message || "Повторите действие.")}</p><p>Подготовленный состав сохранён. Повторный запуск проверит уже созданное задание и не создаст дубликат.</p>${error?.operationId ? `<small>Идентификатор операции: <code>${generationEscape(error.operationId)}</code>.</small>` : ""}<button class="primary-button" id="generationStartPreparedRetry" type="button">Повторить запуск</button></div></div>`;
     holder
       .querySelector("#generationStartPreparedRetry")
       ?.addEventListener("click", startPreparedGeneration);
   } finally {
-    generationBusy = false;
-    if (button) button.disabled = false;
+    if (generationPreflightOperation === operation) {
+      generationPreflightOperation = null;
+      generationBusy = false;
+      if (context.isCurrent() && button) button.disabled = false;
+    }
   }
 }
 
@@ -170,11 +231,12 @@ async function prepareGenerationWithPreflight(event) {
   event.stopImmediatePropagation();
   if (generationBusy) return;
   const template = selectedGenerationTemplate();
-  const spaceId = currentGenerationSpaceId();
+  const context = globalThis.docomatorCaptureSpaceContext();
+  const spaceId = context.spaceId;
   const status = document.querySelector("#documentGenerationStatus");
   const button = document.querySelector("#generationSubmit");
   const message = document.querySelector("#generationFormMessage");
-  if (!template || !spaceId || !status || !button || !message) return;
+  if (!template || !spaceId || !context.isCurrent() || !status || !button || !message) return;
   setGenerationStep(3);
 
   let source;
@@ -186,14 +248,17 @@ async function prepareGenerationWithPreflight(event) {
     return;
   }
 
-  generationBusy = true;
+  generationPreflightRevision += 1;
+  generationPreparedRun = null;
+  if (typeof generationInvalidateCorrections === "function") generationInvalidateCorrections();
+  const operation = beginGenerationPreflightOperation(context);
   button.disabled = true;
   message.className = "is-loading";
   message.textContent = "Сохраняем выбранный состав и проверяем обязательные данные.";
   status.innerHTML = `<div class="generation-state is-pending" role="status"><div><strong>Проверяем обязательные данные</strong><p>Система покажет, каких сведений не хватает до запуска.</p></div></div>`;
   try {
     const snapshotBody = await generationFetchJson(
-      `/api/v1/spaces/${encodeURIComponent(spaceId)}/audience-snapshots`,
+      context.endpoint("/audience-snapshots"),
       {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -203,6 +268,7 @@ async function prepareGenerationWithPreflight(event) {
         })
       }
     );
+    if (!generationPreflightOperationCurrent(operation)) return;
     generationPreparedRun = {
       spaceId,
       activeReleaseId: template.id,
@@ -211,6 +277,7 @@ async function prepareGenerationWithPreflight(event) {
       preflight: null
     };
     const preflight = await inspectPreparedGeneration();
+    if (!generationPreflightOperationCurrent(operation) || !preflight) return;
     if (preflight?.missingMemberCount === 0) {
       generationBusy = false;
       await startPreparedGeneration();
@@ -219,13 +286,17 @@ async function prepareGenerationWithPreflight(event) {
     message.className = "is-warning";
     message.textContent = `Проверка завершена: готовы ${preflight.readyMemberCount} из ${preflight.memberCount}. Исправьте пропуски или сформируйте только готовые документы.`;
   } catch (error) {
+    if (!generationPreflightOperationCurrent(operation)) return;
     generationPreparedRun = null;
     message.className = "is-error";
     message.textContent = "Подготовка не завершена. Выбранные параметры остались в форме.";
     status.innerHTML = `<div class="generation-state is-error"><span aria-hidden="true">⛔</span><div><strong>Подготовка не выполнена</strong><p>${generationEscape(error?.message || "Повторите действие.")}</p>${error?.operationId ? `<small>Идентификатор операции: <code>${generationEscape(error.operationId)}</code>.</small>` : ""}</div></div>`;
   } finally {
-    generationBusy = false;
-    button.disabled = false;
+    if (generationPreflightOperation === operation) {
+      generationPreflightOperation = null;
+      generationBusy = false;
+      if (context.isCurrent()) button.disabled = false;
+    }
   }
 }
 
@@ -310,14 +381,15 @@ function applyGenerationFormUx() {
 }
 
 function invalidatePreparedGeneration() {
-  if (!generationPreparedRun || generationBusy) return;
-  generationPreparedRun = null;
+  if (!generationPreparedRun && !generationPreflightOperation) return;
+  invalidateGenerationPreflightContext(false);
   setGenerationStep(1);
   const status = document.querySelector("#documentGenerationStatus");
   const button = document.querySelector("#generationSubmit");
   const message = document.querySelector("#generationFormMessage");
   if (status) status.replaceChildren();
   if (button) {
+    button.disabled = false;
     button.hidden = false;
     updateGenerationEstimate();
   }
