@@ -1,6 +1,7 @@
 export const DATA_IMPORT_ERROR_CODES = [
   "required_value_missing",
   "duplicate_identity",
+  "conflicting_property_value",
   "invalid_number",
   "invalid_integer",
   "invalid_boolean",
@@ -33,7 +34,8 @@ export const DATA_IMPORT_OPERATION_ERROR_CODES = [
   "mapping_ambiguous",
   "mapping_type_mismatch",
   "mapping_duplicate_target",
-  "mapping_target_missing"
+  "mapping_target_missing",
+  "import_correction_invalid"
 ] as const;
 
 export type DataImportOperationErrorCode =
@@ -55,6 +57,7 @@ export interface DataImportOperationIssue {
   severity: DataImportIssueSeverity;
   message: string;
   suggestedAction: string;
+  rowNumber?: number;
   column?: string;
   propertyKey?: string;
   rawValue?: string;
@@ -96,6 +99,7 @@ export function dataImportOperationIssue(
     severity: input.severity ?? "error",
     message: input.message,
     suggestedAction: input.suggestedAction,
+    ...(input.rowNumber === undefined ? {} : { rowNumber: input.rowNumber }),
     ...(input.column === undefined ? {} : { column: input.column }),
     ...(input.propertyKey === undefined ? {} : { propertyKey: input.propertyKey }),
     ...(input.rawValue === undefined ? {} : { rawValue: input.rawValue }),
@@ -148,6 +152,8 @@ export function dataImportSuggestedAction(code: DataImportErrorCode): string {
       return "Заполните обязательную ячейку либо выберите другую колонку для названия или устойчивого идентификатора.";
     case "duplicate_identity":
       return "Исправьте повтор в исходной таблице или выберите колонку, где значения действительно уникальны.";
+    case "conflicting_property_value":
+      return "В колонках одного поля указаны разные значения. Исправьте ячейку, оставьте ненужную ячейку пустой или сопоставьте колонки с разными полями. Исходная таблица сохранена.";
     case "invalid_integer":
     case "invalid_number":
       return "Если это код или номер, выберите текстовый тип. Если это число — исправьте значение в таблице.";
@@ -183,6 +189,7 @@ function defaultRepair(input: DataImportRowIssueInput): DataImportRepair {
   }
   if (
     input.code === "required_value_missing" ||
+    input.code === "conflicting_property_value" ||
     input.code === "invalid_boolean" ||
     input.code === "invalid_date" ||
     input.code === "invalid_datetime" ||

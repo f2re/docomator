@@ -361,6 +361,7 @@ function parseWorksheetRows(input: {
         : implicitRowNumber + 1;
     implicitRowNumber = sourceRowNumber;
     const cells: string[] = [];
+    const usedColumns = new Set<number>();
     let nextColumn = 0;
     for (const cellMatch of rowXml.matchAll(
       /<(?:[A-Za-z_][\w.-]*:)?c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?c>)/gu
@@ -376,6 +377,14 @@ function parseWorksheetRows(input: {
         );
       }
       const index = explicitColumn >= 0 ? explicitColumn : nextColumn;
+      if (usedColumns.has(index)) {
+        throw new XlsxImportParseError(
+          "xlsx_structure_invalid",
+          `В строке ${sourceRowNumber} одна ячейка записана несколько раз. Значения не объединены и не потеряны.`,
+          "Откройте исходную книгу в Excel или LibreOffice и сохраните её заново как XLSX."
+        );
+      }
+      usedColumns.add(index);
       const value = cellValue(
         cellXml,
         attributes,

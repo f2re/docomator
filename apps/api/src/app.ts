@@ -72,7 +72,7 @@ import {
   TemplateTestVersionValidationError
 } from "@docomator/storage";
 import { KnowledgeRegistry } from "@docomator/storage/internal";
-import { TemplateCompilerError } from "@docomator/template-compiler";
+import { PersonNameDeclensionError, TemplateCompilerError } from "@docomator/template-compiler";
 import Fastify, {
   type FastifyError,
   type FastifyInstance
@@ -495,7 +495,7 @@ export function buildApp(
     }
 
     void reply.code(statusCode).send({
-      error: { code, message },
+      error: { code, message, ...(error instanceof PersonNameDeclensionError ? { details: error.details } : {}) },
       correlationId: requestCorrelationId
     });
   });

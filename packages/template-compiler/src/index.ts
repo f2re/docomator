@@ -45,6 +45,7 @@ export type {
 } from "./audience-render.js";
 
 export {
+  normalizeScalarValueForRendering,
   readScalarValue,
   renderDocxRepeatRows,
   renderScalarValue
@@ -92,6 +93,8 @@ export {
   parseScalarFormatter
 } from "./scalar-formatter.js";
 export type { ScalarFormatter } from "./scalar-formatter.js";
+export { PersonNameDeclensionError, PERSON_NAME_CASES } from "./person-name-declension.js";
+export type { PersonNameCase, PersonNameGender, FamilyNameRule } from "./person-name-declension.js";
 
 export type {
   ReadScalarValueInput,

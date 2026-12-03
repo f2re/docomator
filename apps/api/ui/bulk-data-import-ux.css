@@ -5,6 +5,13 @@
 .bulk-import-mapping-row,
 .bulk-import-mapping-row > *,
 .bulk-import-core-fields > *,
+.bulk-import-upload,
+.bulk-import-panel .panel-heading > *,
+.bulk-import-panel .generation-field,
+.bulk-import-normalization,
+.bulk-import-normalization > *,
+.bulk-import-normalization .operator-check > span,
+.bulk-import-drop-copy > span:last-child,
 #bulkImportFileSource > * {
   min-width: 0;
 }
@@ -15,6 +22,20 @@
 .bulk-import-mappings {
   box-sizing: border-box;
   max-width: 100%;
+}
+
+.bulk-import-panel,
+.bulk-import-normalization {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+
+.bulk-import-panel .primary-button,
+.bulk-import-panel .secondary-button {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .bulk-import-drop-zone {
@@ -333,5 +354,30 @@
   padding: 0.3rem 0.45rem;
   background: var(--danger-soft);
   color: var(--text) !important;
+  overflow-wrap: anywhere;
+}
+
+.bulk-import-cell-repair,
+.bulk-import-cell-repair .generation-field {
+  display: grid;
+  min-width: 0;
+  max-width: 100%;
+  gap: var(--space-2, 0.5rem);
+}
+
+.bulk-import-cell-repair {
+  grid-column: 1 / -1;
+}
+
+.bulk-import-cell-repair textarea {
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  resize: vertical;
+}
+
+.bulk-import-cell-repair button {
+  white-space: normal;
   overflow-wrap: anywhere;
 }

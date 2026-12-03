@@ -16,6 +16,7 @@ import {
 const MAX_VISUAL_XML_BYTES = 16 * 1024 * 1024;
 const MAX_VISUAL_MEDIA_BYTES = 4 * 1024 * 1024;
 const MAX_VISUAL_MEDIA_TOTAL_BYTES = 12 * 1024 * 1024;
+const MAX_VISUAL_COLUMN_VISITS = 65_536;
 
 export interface VisualTextStyle {
   bold: boolean;
@@ -40,6 +41,9 @@ export interface VisualParagraphStyle {
   spaceBeforePt: number | null;
   spaceAfterPt: number | null;
   lineHeightPt: number | null;
+  /** Word's automatic line spacing uses 240ths of a line, not twips. */
+  lineHeightMultiple?: number | null;
+  lineHeightRule?: "auto" | "exact" | "atLeast" | null;
   backgroundColor: string | null;
 }
 
@@ -53,6 +57,8 @@ export interface VisualCellStyle {
   backgroundColor: string | null;
   verticalAlign: "top" | "center" | "bottom" | null;
   widthPt: number | null;
+  widthPercent?: number | null;
+  paddingPt?: { top: number | null; right: number | null; bottom: number | null; left: number | null };
   borders: {
     top: VisualBorderSide;
     right: VisualBorderSide;
@@ -83,6 +89,8 @@ export interface VisualDocxTable {
   part: string;
   tableIndex: number;
   widthPt: number | null;
+  widthPercent?: number | null;
+  alignment?: "left" | "center" | "right" | null;
   columnWidthsPt: number[];
   cells: Array<{
     rowIndex: number;
@@ -124,6 +132,8 @@ export interface VisualXlsxCellStyle {
 export interface VisualXlsxSheet {
   name: string;
   path: string;
+  defaultColumnWidthChars?: number;
+  defaultRowHeightPt?: number | null;
   columns: Array<{ column: number; widthChars: number; hidden: boolean }>;
   rows: Array<{ row: number; heightPt: number | null; hidden: boolean }>;
   merges: string[];
@@ -174,10 +184,19 @@ interface PackageEntry {
   buffer: Buffer;
 }
 
+type ParagraphStylePatch = Partial<VisualParagraphStyle> & { lineValue?: number };
+
 interface DocxStyleDefinition {
   id: string;
   basedOn: string | null;
-  paragraph: Partial<VisualParagraphStyle>;
+  paragraph: ParagraphStylePatch;
+  run: Partial<VisualTextStyle>;
+}
+
+interface DocxStyles {
+  definitions: Map<string, DocxStyleDefinition>;
+  defaultParagraphId: string | null;
+  paragraph: ParagraphStylePatch;
   run: Partial<VisualTextStyle>;
 }
 
@@ -503,12 +522,15 @@ function mergeDefined<T extends object>(base: T, patch: Partial<T>): T {
   return result;
 }
 
-function runStylePatch(rPr: XmlNode | undefined): Partial<VisualTextStyle> {
+function runStylePatch(rPr: XmlNode | undefined, themeFonts: ReadonlyMap<string, string> = new Map()): Partial<VisualTextStyle> {
   if (!rPr) return {};
   const underline = child(rPr, "u");
   const font = child(rPr, "rFonts");
   const highlight = attr(child(rPr, "highlight"), "val");
   const vertical = attr(child(rPr, "vertAlign"), "val");
+  const themeName = attr(font, "asciiTheme") ?? attr(font, "hAnsiTheme");
+  const family = (themeName ? themeFonts.get(themeName) : undefined)
+    ?? attr(font, "ascii") ?? attr(font, "hAnsi") ?? attr(font, "eastAsia");
   return {
     ...(child(rPr, "b") ? { bold: enabled(child(rPr, "b")) } : {}),
     ...(child(rPr, "i") ? { italic: enabled(child(rPr, "i")) } : {}),
@@ -516,11 +538,11 @@ function runStylePatch(rPr: XmlNode | undefined): Partial<VisualTextStyle> {
     ...(child(rPr, "strike") ? { strike: enabled(child(rPr, "strike")) } : {}),
     ...(child(rPr, "color") ? { color: normalizedHex(attr(child(rPr, "color"), "val")) } : {}),
     ...(child(rPr, "highlight") ? { backgroundColor: highlight ? (WORD_HIGHLIGHTS[highlight] ?? null) : null } : {}),
-    ...(font ? { fontFamily: attr(font, "ascii") ?? attr(font, "hAnsi") ?? attr(font, "eastAsia") ?? null } : {}),
+    ...(family !== undefined ? { fontFamily: family } : {}),
     ...(child(rPr, "sz") ? { fontSizePt: halfPointsToPt(attr(child(rPr, "sz"), "val")) } : {}),
     ...(child(rPr, "caps") ? { caps: enabled(child(rPr, "caps")) } : {}),
     ...(child(rPr, "smallCaps") ? { smallCaps: enabled(child(rPr, "smallCaps")) } : {}),
-    ...(vertical === "superscript" || vertical === "subscript" ? { verticalAlign: vertical } : {})
+    ...(vertical === "superscript" || vertical === "subscript" || vertical === "baseline" ? { verticalAlign: vertical } : {})
   };
 }
 
@@ -534,16 +556,27 @@ function emptyParagraphStyle(): VisualParagraphStyle {
     spaceBeforePt: null,
     spaceAfterPt: null,
     lineHeightPt: null,
+    lineHeightMultiple: null,
+    lineHeightRule: null,
     backgroundColor: null
   };
 }
 
-function paragraphStylePatch(pPr: XmlNode | undefined): Partial<VisualParagraphStyle> {
+function paragraphStylePatch(pPr: XmlNode | undefined): ParagraphStylePatch {
   if (!pPr) return {};
   const alignment = attr(child(pPr, "jc"), "val");
   const ind = child(pPr, "ind");
   const spacing = child(pPr, "spacing");
   const fill = attr(child(pPr, "shd"), "fill");
+  const line = safeNumber(attr(spacing, "line"));
+  const rule = attr(spacing, "lineRule");
+  const lineRule = rule === "exact" || rule === "atLeast" ? rule : "auto";
+  const left = attr(ind, "left") ?? attr(ind, "start");
+  const right = attr(ind, "right") ?? attr(ind, "end");
+  const first = attr(ind, "firstLine");
+  const hanging = attr(ind, "hanging");
+  const before = attr(spacing, "before");
+  const after = attr(spacing, "after");
   const normalizedAlignment = alignment === "center" || alignment === "right" || alignment === "both"
     ? (alignment === "both" ? "justify" : alignment)
     : alignment === "left" || alignment === "start"
@@ -551,41 +584,56 @@ function paragraphStylePatch(pPr: XmlNode | undefined): Partial<VisualParagraphS
       : null;
   return {
     ...(alignment ? { alignment: normalizedAlignment } : {}),
-    ...(ind ? { marginLeftPt: twipsToPt(attr(ind, "left") ?? attr(ind, "start")) } : {}),
-    ...(ind ? { marginRightPt: twipsToPt(attr(ind, "right") ?? attr(ind, "end")) } : {}),
-    ...(ind ? { firstLinePt: twipsToPt(attr(ind, "firstLine")) } : {}),
-    ...(ind ? { hangingPt: twipsToPt(attr(ind, "hanging")) } : {}),
-    ...(spacing ? { spaceBeforePt: twipsToPt(attr(spacing, "before")) } : {}),
-    ...(spacing ? { spaceAfterPt: twipsToPt(attr(spacing, "after")) } : {}),
-    ...(spacing ? { lineHeightPt: twipsToPt(attr(spacing, "line")) } : {}),
+    // An omitted attribute inherits independently: changing left indentation
+    // must not erase the inherited first-line indent or paragraph spacing.
+    ...(left !== undefined ? { marginLeftPt: twipsToPt(left) } : {}),
+    ...(right !== undefined ? { marginRightPt: twipsToPt(right) } : {}),
+    ...(first !== undefined ? { firstLinePt: twipsToPt(first), hangingPt: null } : {}),
+    ...(hanging !== undefined ? { hangingPt: twipsToPt(hanging), firstLinePt: null } : {}),
+    ...(before !== undefined ? { spaceBeforePt: twipsToPt(before) } : {}),
+    ...(after !== undefined ? { spaceAfterPt: twipsToPt(after) } : {}),
+    // Keep value and rule separate until the entire style cascade is known.
+    // Either attribute can be inherited without the other.
+    ...(rule !== undefined ? { lineHeightRule: lineRule } : {}),
+    ...(line !== null ? { lineValue: line } : {}),
     ...(fill && fill !== "auto" ? { backgroundColor: normalizedHex(fill) } : {})
   };
 }
 
-function parseDocxStyles(styles: XmlNode | null): Map<string, DocxStyleDefinition> {
+function parseDocxStyles(styles: XmlNode | null, themeFonts: ReadonlyMap<string, string>): DocxStyles {
   const result = new Map<string, DocxStyleDefinition>();
+  let defaultParagraphId: string | null = null;
   for (const style of descendants(styles ?? undefined, "style")) {
     const id = attr(style, "styleId");
     if (!id) continue;
+    if (attr(style, "type") === "paragraph" && ["1", "true", "on"].includes(attr(style, "default") ?? "")) {
+      defaultParagraphId = id;
+    }
     result.set(id, {
       id,
       basedOn: attr(child(style, "basedOn"), "val") ?? null,
       paragraph: paragraphStylePatch(child(style, "pPr")),
-      run: runStylePatch(child(style, "rPr"))
+      run: runStylePatch(child(style, "rPr"), themeFonts)
     });
   }
-  return result;
+  const defaults = descendants(styles ?? undefined, "docDefaults")[0];
+  return {
+    definitions: result,
+    defaultParagraphId,
+    paragraph: paragraphStylePatch(child(child(defaults, "pPrDefault"), "pPr")),
+    run: runStylePatch(child(child(defaults, "rPrDefault"), "rPr"), themeFonts)
+  };
 }
 
 function resolveDocxStyle(
   styles: ReadonlyMap<string, DocxStyleDefinition>,
   id: string | null,
   seen: Set<string> = new Set()
-): { paragraph: VisualParagraphStyle; run: VisualTextStyle } {
-  if (!id || seen.has(id)) return { paragraph: emptyParagraphStyle(), run: emptyTextStyle() };
+): { paragraph: ParagraphStylePatch; run: Partial<VisualTextStyle> } {
+  if (!id || seen.has(id) || seen.size >= 64) return { paragraph: {}, run: {} };
   seen.add(id);
   const style = styles.get(id);
-  if (!style) return { paragraph: emptyParagraphStyle(), run: emptyTextStyle() };
+  if (!style) return { paragraph: {}, run: {} };
   const base = resolveDocxStyle(styles, style.basedOn, seen);
   return {
     paragraph: mergeDefined(base.paragraph, style.paragraph),
@@ -687,18 +735,43 @@ function emptyBorders(): VisualCellStyle["borders"] {
   return { top: empty(), right: empty(), bottom: empty(), left: empty() };
 }
 
-function docxCellStyle(tcPr: XmlNode | undefined): VisualCellStyle {
+function wordWidth(node: XmlNode | undefined): { widthPt: number | null; widthPercent: number | null } {
+  const type = attr(node, "type") ?? "dxa";
+  const value = attr(node, "w");
+  const percent = type === "pct"
+    ? value?.endsWith("%") ? safeNumber(value.slice(0, -1)) : (safeNumber(value) ?? 0) / 50
+    : null;
+  return {
+    widthPt: type === "dxa" ? twipsToPt(value) : null,
+    widthPercent: percent
+  };
+}
+
+function docxCellStyle(
+  tcPr: XmlNode | undefined,
+  tablePr: XmlNode | undefined,
+  edges: { top: boolean; right: boolean; bottom: boolean; left: boolean }
+): VisualCellStyle {
   const borders = child(tcPr, "tcBorders");
+  const tableBorders = child(tablePr, "tblBorders");
   const vertical = attr(child(tcPr, "vAlign"), "val");
+  const margins = child(tcPr, "tcMar");
+  const defaults = child(tablePr, "tblCellMar");
+  const padding = (side: string, alternate?: string): number | null => {
+    const node = child(margins, side) ?? (alternate ? child(margins, alternate) : undefined)
+      ?? child(defaults, side) ?? (alternate ? child(defaults, alternate) : undefined);
+    return node ? wordWidth(node).widthPt : null;
+  };
   return {
     backgroundColor: normalizedHex(attr(child(tcPr, "shd"), "fill")),
     verticalAlign: vertical === "center" || vertical === "bottom" || vertical === "top" ? vertical : null,
-    widthPt: twipsToPt(attr(child(tcPr, "tcW"), "w")),
+    ...wordWidth(child(tcPr, "tcW")),
+    paddingPt: { top: padding("top"), right: padding("right", "end"), bottom: padding("bottom"), left: padding("left", "start") },
     borders: {
-      top: borderSide(child(borders, "top")),
-      right: borderSide(child(borders, "right")),
-      bottom: borderSide(child(borders, "bottom")),
-      left: borderSide(child(borders, "left"))
+      top: borderSide(child(borders, "top") ?? child(tableBorders, edges.top ? "top" : "insideH")),
+      right: borderSide(child(borders, "right") ?? child(borders, "end") ?? child(tableBorders, edges.right ? "right" : "insideV")),
+      bottom: borderSide(child(borders, "bottom") ?? child(tableBorders, edges.bottom ? "bottom" : "insideH")),
+      left: borderSide(child(borders, "left") ?? child(borders, "start") ?? child(tableBorders, edges.left ? "left" : "insideV"))
     }
   };
 }
@@ -733,7 +806,16 @@ function parseDocxVisual(
   for (const element of structure.elements) {
     if (element.kind === "paragraph") paragraphMap.set(`${element.part}\u0000${element.index}`, element);
   }
-  const styles = parseDocxStyles(xmlEntry(entries, "word/styles.xml"));
+  const themeRelation = [...relationships(xmlEntry(entries, "word/_rels/document.xml.rels")).values()]
+    .find((relation) => !relation.external && relation.type.endsWith("/theme"));
+  const themePath = themeRelation ? safeRelationshipTarget("word/document.xml", themeRelation.target, "word") : "word/theme/theme1.xml";
+  const theme = themePath ? xmlEntry(entries, themePath) : null;
+  const themeFonts = new Map<string, string>();
+  for (const kind of ["major", "minor"] as const) {
+    const family = attr(child(descendants(theme ?? undefined, `${kind}Font`)[0], "latin"), "typeface");
+    if (family) for (const script of ["Ascii", "HAnsi"]) themeFonts.set(`${kind}${script}`, family);
+  }
+  const styles = parseDocxStyles(xmlEntry(entries, "word/styles.xml"), themeFonts);
   const paragraphs: VisualDocxParagraph[] = [];
   const tables: VisualDocxTable[] = [];
   const mediaBudget = { used: 0 };
@@ -751,17 +833,26 @@ function parseDocxVisual(
       const element = paragraphMap.get(`${partName}\u0000${paragraphIndex}`);
       if (!element) return;
       const pPr = child(node, "pPr");
-      const styleId = attr(child(pPr, "pStyle"), "val") ?? null;
-      const inherited = resolveDocxStyle(styles, styleId);
-      const paragraphStyle = mergeDefined(inherited.paragraph, paragraphStylePatch(pPr));
+      const styleId = attr(child(pPr, "pStyle"), "val") ?? styles.defaultParagraphId;
+      const inherited = resolveDocxStyle(styles.definitions, styleId);
+      const paragraphPatch = mergeDefined(mergeDefined(styles.paragraph, inherited.paragraph), paragraphStylePatch(pPr));
+      const { lineValue, ...paragraphProperties } = paragraphPatch;
+      const paragraphStyle = mergeDefined(emptyParagraphStyle(), paragraphProperties);
+      if (lineValue !== undefined) {
+        const lineRule = paragraphStyle.lineHeightRule ?? "auto";
+        paragraphStyle.lineHeightRule = lineRule;
+        paragraphStyle.lineHeightPt = lineRule === "auto" ? null : lineValue / 20;
+        paragraphStyle.lineHeightMultiple = lineRule === "auto" ? lineValue / 240 : null;
+      }
+      const inheritedRun = mergeDefined(mergeDefined(emptyTextStyle(), styles.run), inherited.run);
       const runStyles: VisualTextStyle[] = [];
       const images: VisualEmbeddedImage[] = [];
       for (const run of descendants(node, "r")) {
         const rStyleId = attr(child(child(run, "rPr"), "rStyle"), "val") ?? null;
         const baseRun = rStyleId
-          ? mergeDefined(inherited.run, resolveDocxStyle(styles, rStyleId).run)
-          : inherited.run;
-        runStyles.push(mergeDefined(baseRun, runStylePatch(child(run, "rPr"))));
+          ? mergeDefined(inheritedRun, resolveDocxStyle(styles.definitions, rStyleId).run)
+          : inheritedRun;
+        runStyles.push(mergeDefined(baseRun, runStylePatch(child(run, "rPr"), themeFonts)));
         for (const blip of descendants(run, "blip")) {
           const relationshipId = attr(blip, "embed");
           if (!relationshipId) continue;
@@ -795,16 +886,19 @@ function parseDocxVisual(
       tableIndex += 1;
       const tablePr = child(table, "tblPr");
       const grid = child(table, "tblGrid");
+      const alignment = attr(child(tablePr, "jc"), "val");
       const visualTable: VisualDocxTable = {
         part: partName,
         tableIndex,
-        widthPt: twipsToPt(attr(child(tablePr, "tblW"), "w")),
+        ...wordWidth(child(tablePr, "tblW")),
+        alignment: alignment === "center" || alignment === "right" ? alignment : "left",
         columnWidthsPt: children(grid, "gridCol").map((column) => twipsToPt(attr(column, "w")) ?? 0),
         cells: []
       };
       const rows = children(table, "tr");
       rows.forEach((row, rowIndex) => {
-        children(row, "tc").forEach((cell, columnIndex) => {
+        const cells = children(row, "tc");
+        cells.forEach((cell, columnIndex) => {
           const tcPr = child(cell, "tcPr");
           const merge = child(tcPr, "vMerge");
           visualTable.cells.push({
@@ -812,7 +906,7 @@ function parseDocxVisual(
             columnIndex,
             columnSpan: Math.max(1, Math.trunc(safeNumber(attr(child(tcPr, "gridSpan"), "val")) ?? 1)),
             verticalMerge: merge ? ((attr(merge, "val") ?? "continue") === "restart" ? "restart" : "continue") : null,
-            style: docxCellStyle(tcPr)
+            style: docxCellStyle(tcPr, tablePr, { top: rowIndex === 0, right: columnIndex === cells.length - 1, bottom: rowIndex === rows.length - 1, left: columnIndex === 0 })
           });
           for (const item of cell.children) {
             if (item.localName === "p") parseParagraph(item);
@@ -997,14 +1091,22 @@ function parseXlsxSheet(
 ): VisualXlsxSheet {
   const root = xmlEntry(entries, sheetPath);
   const worksheet = root?.children.find((item) => item.localName === "worksheet") ?? root?.children[0];
+  const sheetFormat = child(worksheet, "sheetFormatPr");
+  const defaultColumnWidthChars = safeNumber(attr(sheetFormat, "defaultColWidth")) ?? 8.43;
+  const defaultRowHeightPt = safeNumber(attr(sheetFormat, "defaultRowHeight"));
   const elementMap = new Map(elements.map((element) => [element.address.toUpperCase(), element]));
-  const columns: VisualXlsxSheet["columns"] = [];
+  const columnStyles = new Map<number, VisualXlsxSheet["columns"][number]>();
+  let columnVisits = 0;
   for (const col of children(child(worksheet, "cols"), "col")) {
     const min = Math.max(1, Math.trunc(safeNumber(attr(col, "min")) ?? 1));
     const max = Math.max(min, Math.trunc(safeNumber(attr(col, "max")) ?? min));
-    const width = safeNumber(attr(col, "width")) ?? 8.43;
+    const width = safeNumber(attr(col, "width")) ?? defaultColumnWidthChars;
     for (let column = min; column <= Math.min(max, 16_384); column += 1) {
-      columns.push({ column, widthChars: width, hidden: attr(col, "hidden") === "1" });
+      if (++columnVisits > MAX_VISUAL_COLUMN_VISITS) {
+        throw new DocumentIntakeError("visual_layout_limit", 422,
+          "Оформление листа содержит слишком много перекрывающихся диапазонов колонок. Исходник сохранён; используйте список ячеек и проверьте пробную копию.");
+      }
+      columnStyles.set(column, { column, widthChars: width, hidden: attr(col, "hidden") === "1" });
     }
   }
   const rows: VisualXlsxSheet["rows"] = [];
@@ -1013,7 +1115,7 @@ function parseXlsxSheet(
     const rowNumber = Math.max(1, Math.trunc(safeNumber(attr(row, "r")) ?? rows.length + 1));
     rows.push({
       row: rowNumber,
-      heightPt: safeNumber(attr(row, "ht")),
+      heightPt: safeNumber(attr(row, "ht")) ?? defaultRowHeightPt,
       hidden: attr(row, "hidden") === "1"
     });
     for (const cell of children(row, "c")) {
@@ -1089,7 +1191,7 @@ function parseXlsxSheet(
       if (image) images.push(image);
     }
   }
-  return { name: sheetName, path: sheetPath, columns, rows, merges, header, footer, cells: visualCells, images };
+  return { name: sheetName, path: sheetPath, defaultColumnWidthChars, defaultRowHeightPt, columns: [...columnStyles.values()], rows, merges, header, footer, cells: visualCells, images };
 }
 
 function parseXlsxVisual(
@@ -1129,6 +1231,7 @@ function visualEntry(name: string): boolean {
   return (
     name === "word/document.xml" ||
     name === "word/styles.xml" ||
+    /^word\/theme\/[^/]+\.xml$/u.test(name) ||
     /^word\/(header|footer)[0-9]+\.xml$/u.test(name) ||
     name === "word/footnotes.xml" ||
     name === "word/endnotes.xml" ||

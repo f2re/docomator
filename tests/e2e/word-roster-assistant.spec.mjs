@@ -76,6 +76,11 @@ test("повторяемую строку Word можно сохранить, п
   await expect(
     panel.locator("[data-row-editor-column]").nth(1).locator("[data-row-editor-mode]")
   ).toHaveValue("system:name");
+  const nameCard = panel.locator("[data-row-editor-column]").nth(1);
+  await nameCard.locator("[data-row-name-source]").selectOption("given-family");
+  await nameCard.locator("[data-person-name-case]").selectOption("dative");
+  await nameCard.locator(".structure-name-exceptions > summary").click();
+  await nameCard.locator("[data-person-name-gender]").selectOption("female");
 
   await panel.locator("#rowEditorSave").click();
   await expect(panel).toContainText("Строка сохранена");
@@ -95,7 +100,9 @@ test("повторяемую строку Word можно сохранить, п
 
   await panel.locator("#rowEditorContinueEditing").click();
   await expect(panel.locator("#rowEditorSave")).toBeEnabled();
-  const nameCard = panel.locator("[data-row-editor-column]").nth(1);
+  await expect(nameCard.locator("[data-row-name-source]")).toHaveValue("given-family");
+  await expect(nameCard.locator("[data-person-name-case]")).toHaveValue("dative");
+  await expect(nameCard.locator("[data-person-name-gender]")).toHaveValue("female");
   await nameCard
     .locator("[data-row-name-presentation]")
     .selectOption("family-initials");
@@ -110,10 +117,20 @@ test("повторяемую строку Word можно сохранить, п
     scenario.fieldUpdateRequests.find((request) => request.personName)
   ).toMatchObject({
     personName: {
-      sourceOrder: "family-given-patronymic",
-      pattern: "{Фамилия} {И}.{О}."
+      sourceOrder: "given-family",
+      pattern: "{Фамилия} {И}.{О}.",
+      grammaticalCase: "dative", gender: "female", familyNameRule: "auto"
     }
   });
   expect(scenario.primary.drafts[0].fields).toHaveLength(3);
   expect(scenario.primary.drafts[0].repeatBinding).not.toBeNull();
+  const nameField = scenario.primary.drafts[0].fields.find((field) => field.formatter?.kind === "person-name.ru");
+  await panel.locator("#rowEditorContinueTrial").click();
+  await expect(page.locator("#templateMultiTrialForm")).toBeVisible();
+  await page.locator("#templateMultiTrialFillExamples").click();
+  await expect(page.locator(`#templateMultiTrialFields [data-field-id="${nameField.id}"]`)).toHaveValue("Анна Иванова");
+  await page.locator('[data-template-wizard-go="2"]').click();
+  await page.locator("#documentTemplateSave").click();
+  await expect(page.locator("#configuredTemplateSaveStatus")).toContainText("Шаблон сохранён");
+  expect(scenario.multiTrialBodies.at(-1).values.find((item) => item.fieldId === nameField.id).value).toBe("Анна Иванова");
 });

@@ -99,7 +99,7 @@ const multiTrialDraftValues = new Map();
 const multiTrialKnownFieldIdsByDraft = new Map();
 
 function multiTrialDraftValueKey(draftId, field) {
-  return `${draftId}:${field.key || field.id}`;
+  return `${draftId}:${field.id}`;
 }
 
 function multiTrialRememberValues() {
@@ -118,6 +118,9 @@ function multiTrialRememberValues() {
 }
 
 function multiTrialSample(field) {
+  if (field.formatter?.kind === "person-name.ru") {
+    return structureNameExample(field.formatter.pattern, field.formatter.sourceOrder, field.formatter).source;
+  }
   const text = `${field.label || ""} ${field.key || ""}`.toLocaleLowerCase("ru-RU");
   if (field.valueType === "boolean") return "true";
   if (field.valueType === "number") return "1.5";

@@ -558,17 +558,14 @@ export class TemplateDraftRegistry {
       }
       const duplicate = connection
         .prepare(`
-          SELECT field_key, element_id
+          SELECT element_id
           FROM template_draft_fields
-          WHERE draft_id = ? AND (field_key = ? OR element_id = ?)
+          WHERE draft_id = ? AND element_id = ?
         `)
-        .get(draftId, key, elementId) as
-        | { field_key: string; element_id: string }
+        .get(draftId, elementId) as
+        | { element_id: string }
         | undefined;
       if (duplicate !== undefined) {
-        if (duplicate.field_key === key) {
-          throw new TemplateDraftConflictError(`Template field already exists: ${key}`);
-        }
         throw new TemplateDraftConflictError(
           `Template element already has a scalar field: ${elementId}`
         );

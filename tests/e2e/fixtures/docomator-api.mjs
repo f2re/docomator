@@ -113,12 +113,12 @@ function sharedResultFixture(space, spaceId = E2E_SPACE_ID) {
   };
 }
 
-function structureReport(fileName, repeatTemplate = false, studentRosterTemplate = false) {
+function structureReport(fileName, repeatTemplate = false, studentRosterTemplate = false, sourceSha256 = null) {
   const format = fileName.toLowerCase().endsWith(".xlsx") ? "xlsx" : "docx";
   const common = {
     fileName,
     format,
-    sourceSha256: `e2e-${format}-source-sha256`,
+    sourceSha256: sourceSha256 || `e2e-${format}-source-sha256`,
     structureSha256: `e2e-${format}-structure-sha256`,
     truncated: false
   };
@@ -238,11 +238,13 @@ async function jsonBody(request) {
 
 function fieldFormatter(payload) {
   if (payload.personName) {
+    const v2 = ["grammaticalCase", "gender", "familyNameRule"].some((key) => payload.personName[key] !== undefined);
     return {
-      version: 1,
+      version: v2 ? 2 : 1,
       kind: "person-name.ru",
       sourceOrder: payload.personName.sourceOrder,
-      pattern: payload.personName.pattern
+      pattern: payload.personName.pattern,
+      ...(v2 ? { grammaticalCase: payload.personName.grammaticalCase || "nominative", gender: payload.personName.gender || "auto", familyNameRule: payload.personName.familyNameRule || "auto" } : {})
     };
   }
   if (payload.valueType === "number") {
@@ -328,7 +330,8 @@ export function createОформляторScenario(options = {}) {
     inspectedFileName: "Личная карточка.docx",
     format: "docx",
     repeatTemplate: Boolean(options.repeatTemplate),
-    studentRosterTemplate: Boolean(options.studentRosterTemplate)
+    studentRosterTemplate: Boolean(options.studentRosterTemplate),
+    sourceSha256: options.sourceSha256 || null
   };
 }
 
@@ -809,7 +812,7 @@ export async function installОформляторApiMock(page, options = {}) {
         fileName: state.inspectedFileName,
         format: state.format,
         decision: "accepted",
-        sha256: `e2e-${state.format}-source-sha256`,
+        sha256: state.sourceSha256 || `e2e-${state.format}-source-sha256`,
         issues: [],
         summary: {
           fileCount: 8,
@@ -828,7 +831,8 @@ export async function installОформляторApiMock(page, options = {}) {
       data = structureReport(
         url.searchParams.get("fileName") || state.inspectedFileName,
         state.repeatTemplate,
-        state.studentRosterTemplate
+        state.studentRosterTemplate,
+        state.sourceSha256
       );
     } else if (/\/document-sources\/quarantine$/.test(path) && method === "POST") {
       const fileName = url.searchParams.get("fileName") || state.inspectedFileName;
@@ -840,7 +844,7 @@ export async function installОформляторApiMock(page, options = {}) {
         format,
         decision: "accepted",
         sizeBytes: request.postDataBuffer()?.length || 1,
-        sha256: `e2e-${format}-source-sha256`,
+        sha256: state.sourceSha256 || `e2e-${format}-source-sha256`,
         createdAt: "2026-07-15T08:30:00.000Z"
       };
       space.documentSources = [record];
@@ -857,7 +861,8 @@ export async function installОформляторApiMock(page, options = {}) {
       const sourceStructure = structureReport(
         source?.fileName || state.inspectedFileName,
         state.repeatTemplate,
-        state.studentRosterTemplate
+        state.studentRosterTemplate,
+        state.sourceSha256
       );
       let draft = space.drafts[0];
       if (!draft) {

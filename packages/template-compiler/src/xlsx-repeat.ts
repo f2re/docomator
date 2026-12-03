@@ -1778,8 +1778,7 @@ function normalizedRenderFields(
     };
   });
   const ids = normalized.map((field) => field.fieldId);
-  const keys = normalized.map((field) => field.fieldKey);
-  if (new Set(ids).size !== ids.length || new Set(keys).size !== keys.length) {
+  if (new Set(ids).size !== ids.length) {
     throw new TemplateCompilerError(
       "duplicate_repeat_field",
       "Повторяемая строка содержит повторяющееся поле."

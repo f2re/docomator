@@ -245,7 +245,10 @@ test("DOCX-таблица остаётся таблицей в визуальн�
   }));
   expect(overflow.page).toBeLessThanOrEqual(overflow.viewport);
 
-  const firstTarget = page.locator(".template-visual-target").first();
+  // Original document line heights are preserved. The equivalent list provides
+  // full-size targets when the source itself is too dense for touch selection.
+  await page.locator(".template-visual-fallback > summary").click();
+  const firstTarget = page.locator(".template-visual-list-item").first();
   const box = await firstTarget.boundingBox();
   expect(box).not.toBeNull();
   expect(box.height).toBeGreaterThanOrEqual(44);

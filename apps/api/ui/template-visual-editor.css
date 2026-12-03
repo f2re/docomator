@@ -53,25 +53,27 @@
   --template-page-bottom: 56pt;
   --template-page-left: 56pt;
   box-sizing: border-box;
-  width: min(100%, var(--template-page-width));
-  min-height: min(70rem, calc(var(--template-page-width) * 1.414));
+  width: var(--template-page-width);
+  min-height: var(--template-page-height, calc(var(--template-page-width) * 1.414));
   margin: 0 auto;
   padding: var(--template-page-top) var(--template-page-right) var(--template-page-bottom) var(--template-page-left);
-  border: 1px solid var(--border);
+  border: 0;
+  outline: 1px solid var(--border);
   border-radius: calc(var(--radius) - 4px);
-  background: var(--surface);
+  color-scheme: light;
+  background: Canvas;
+  color: CanvasText;
   box-shadow: 0 0.25rem 1rem color-mix(in srgb, var(--text) 8%, transparent);
 }
 
 .template-visual-region {
   position: relative;
-  display: grid;
-  gap: 0.55rem;
+  display: block;
   min-width: 0;
 }
 
 .template-visual-region + .template-visual-region {
-  margin-top: 1rem;
+  margin-top: 0;
 }
 
 .template-visual-region.is-header {
@@ -86,7 +88,7 @@
 }
 
 .template-visual-region.is-body {
-  padding-block: 0.35rem;
+  padding-block: 0;
 }
 
 .template-visual-region-label {
@@ -108,25 +110,26 @@
 .template-visual-target.structure-element {
   position: relative;
   width: 100%;
-  min-height: 44px;
+  min-height: 1em;
   margin: 0;
-  padding: 0.48rem 0.55rem;
-  border: 1px solid transparent;
+  padding: 0;
+  border: 0;
   border-radius: calc(var(--radius) - 7px);
   background: transparent;
   color: inherit;
   cursor: text;
   text-align: inherit;
   white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  overflow-wrap: normal;
 }
 
 .template-visual-paragraph.structure-element {
   display: block;
+  width: auto;
 }
 
 .template-visual-target.structure-element + .template-visual-target.structure-element {
-  margin-top: 0.1rem;
+  margin-top: 0;
 }
 
 .template-visual-target.structure-element:hover {
@@ -162,22 +165,28 @@
 }
 
 .template-visual-target.is-empty {
-  min-height: 2.75rem;
+  min-height: 1em;
   cursor: pointer;
 }
 
 .template-visual-target.is-empty::before {
+  position: absolute;
+  inset: 0;
   content: "Пустое место";
   color: var(--muted);
   font-size: 0.78rem;
   font-style: italic;
+  opacity: 0;
+  pointer-events: none;
 }
+
+.template-visual-target.is-empty:is(:hover, :focus-visible, .is-selected)::before { opacity: 1; }
 
 .template-visual-media {
   display: inline-block;
-  max-width: min(100%, 32rem);
-  height: auto !important;
-  margin: 0.3rem 0.45rem 0.3rem 0;
+  max-width: 100%;
+  height: auto;
+  margin: 0;
   object-fit: contain;
   vertical-align: middle;
 }
@@ -199,14 +208,14 @@
 .template-visual-table-wrap {
   max-width: 100%;
   overflow-x: auto;
-  margin: 0.75rem 0;
-  border: 1px solid var(--border);
-  border-radius: calc(var(--radius) - 6px);
+  margin: 0;
+  border: 0;
+  border-radius: 0;
 }
 
 .template-visual-table {
   width: 100%;
-  min-width: 100%;
+  min-width: 0;
   border-collapse: collapse;
   table-layout: fixed;
   color: inherit;
@@ -225,8 +234,8 @@
   min-width: 0;
   align-content: normal;
   gap: 0;
-  padding: 0.25rem;
-  border: 1px solid var(--border);
+  padding: 0;
+  border: 0;
   border-radius: 0;
   background: transparent;
   vertical-align: top;
@@ -235,15 +244,15 @@
 
 .template-visual-table td {
   min-width: 0;
-  padding: 0.25rem;
-  border: 1px solid var(--border);
-  overflow-wrap: anywhere;
+  padding: 0;
+  border: 0;
+  overflow-wrap: normal;
 }
 
 .template-visual-target.is-table-paragraph,
 .template-visual-table .structure-table-cell-element {
-  min-height: 44px;
-  padding: 0.5rem;
+  min-height: 1em;
+  padding: 0;
 }
 
 .template-visual-inspector.structure-selection {
@@ -393,10 +402,12 @@
 
 .template-xlsx-grid {
   width: max-content;
-  min-width: 100%;
+  min-width: 0;
   border-collapse: collapse;
   table-layout: fixed;
-  color: var(--text);
+  color-scheme: light;
+  background: Canvas;
+  color: CanvasText;
 }
 
 .template-xlsx-row-header-col {
@@ -406,11 +417,11 @@
 .template-xlsx-grid th,
 .template-xlsx-grid td {
   box-sizing: border-box;
-  min-width: 48px;
-  min-height: 28px;
-  padding: 0.35rem 0.45rem;
+  min-width: 0;
+  min-height: 0;
+  padding: 0 2px;
   border: 1px solid var(--border);
-  overflow-wrap: anywhere;
+  overflow: hidden;
 }
 
 .template-xlsx-grid thead th,
@@ -427,12 +438,19 @@
 
 .template-xlsx-grid thead th {
   top: 0;
+  padding-inline: 0;
+  white-space: nowrap;
+  max-width: 0;
+  height: 1.8rem;
 }
 
 .template-xlsx-row-number,
 .template-xlsx-corner {
   left: 0;
 }
+
+.template-xlsx-grid .template-xlsx-row-number { padding-block: 0; }
+.template-xlsx-row-number > span { position: absolute; inset: 0; overflow: hidden; }
 
 .template-xlsx-corner {
   z-index: 3;
@@ -443,14 +461,17 @@
   display: table-cell;
   width: auto;
   height: auto;
-  min-height: 44px;
+  min-height: 0;
   margin: 0;
   border: 1px solid var(--border);
   border-radius: 0;
-  background: var(--surface);
+  background: Canvas;
   cursor: pointer;
   text-align: left;
+  white-space: nowrap;
 }
+
+.template-xlsx-grid td { padding-block: 0; max-width: 0; border-color: color-mix(in srgb, CanvasText 20%, Canvas); }
 
 .template-xlsx-cell.structure-element:hover {
   outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
@@ -542,14 +563,6 @@
 
   .template-visual-canvas {
     padding: 0.5rem;
-  }
-
-  .template-visual-page {
-    --template-page-top: 1rem !important;
-    --template-page-right: 0.65rem !important;
-    --template-page-bottom: 1rem !important;
-    --template-page-left: 0.65rem !important;
-    min-height: 34rem;
   }
 
   .template-xlsx-header-footer {

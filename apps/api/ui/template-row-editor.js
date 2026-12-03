@@ -252,13 +252,13 @@ function rowEditorNameSettings(field, selectedMode) {
   const presentation = formatter?.kind === "identity" && selectedMode !== "system:name"
     ? "identity"
     : known || (formatter?.kind === "person-name.ru" ? "custom" : "full");
-  return { presentation, sourceOrder, pattern };
+  return { presentation, sourceOrder, pattern, version: formatter?.version, grammaticalCase: formatter?.grammaticalCase, gender: formatter?.gender, familyNameRule: formatter?.familyNameRule };
 }
 
 function rowEditorNameOptions(settings) {
   if (!rowEditorIsPerson()) return "";
   return `
-    <div class="row-editor-name" data-row-editor-name${settings.presentation === "identity" ? " hidden" : ""}>
+    <div class="row-editor-name" data-row-editor-name data-name-formatter-version="${settings.version === 2 ? "2" : "1"}"${settings.presentation === "identity" ? " hidden" : ""}>
       <label><span>Как записать ФИО?</span><select data-row-name-presentation>
         <option value="full"${settings.presentation === "full" ? " selected" : ""}>Фамилия Имя Отчество</option>
         <option value="family-initials"${settings.presentation === "family-initials" ? " selected" : ""}>Фамилия И.О.</option>
@@ -269,6 +269,7 @@ function rowEditorNameOptions(settings) {
         <option value="given-patronymic"${settings.presentation === "given-patronymic" ? " selected" : ""}>Имя Отчество</option>
         <option value="custom"${settings.presentation === "custom" ? " selected" : ""}>Свой шаблон…</option>
       </select></label>
+      ${structureNameInflectionControls(settings)}
       <label><span>Как ФИО хранится в карточке?</span><select data-row-name-source>
         <option value="family-given-patronymic"${settings.sourceOrder === "family-given-patronymic" ? " selected" : ""}>Фамилия Имя Отчество</option>
         <option value="given-patronymic-family"${settings.sourceOrder === "given-patronymic-family" ? " selected" : ""}>Имя Отчество Фамилия</option>
@@ -326,20 +327,8 @@ function rowEditorUpdateNamePreview(card) {
     return;
   }
   output.className = "";
-  const values = {
-    Фамилия: "Иванов",
-    Имя: "Иван",
-    Отчество: "Иванович",
-    Ф: "И",
-    И: "И",
-    О: "И"
-  };
-  const rendered = pattern
-    .replace(/\{([^{}]+)\}/gu, (_match, token) => values[token] || "")
-    .replace(/\s+/gu, " ")
-    .replace(/\s+([,.;:])/gu, "$1")
-    .trim();
-  output.textContent = `Пример результата: ${rendered}`;
+  const { result, note } = structureNameExample(pattern, card.querySelector("[data-row-name-source]")?.value || "family-given-patronymic", structureNameInflectionSettings(card));
+  output.textContent = `Пример результата: ${result}.${note}`;
 }
 
 function rowEditorRefreshModeOptions(card) {
@@ -442,7 +431,8 @@ function rowEditorPersonName(card) {
     sourceOrder:
       card.querySelector("[data-row-name-source]")?.value ||
       "family-given-patronymic",
-    pattern
+    pattern,
+    ...structureNameInflectionSettings(card, card.querySelector("[data-row-editor-name]")?.dataset.nameFormatterVersion === "2")
   };
 }
 
@@ -747,6 +737,8 @@ function rowEditorOpen(element) {
     card.querySelector("[data-row-name-presentation]")?.addEventListener("change", () => rowEditorUpdateNamePreview(card));
     card.querySelector("[data-row-name-source]")?.addEventListener("change", () => rowEditorUpdateNamePreview(card));
     card.querySelector("[data-row-name-pattern]")?.addEventListener("input", () => rowEditorUpdateNamePreview(card));
+    card.querySelectorAll("[data-person-name-case], [data-person-name-gender], [data-person-name-family-rule]")
+      .forEach((control) => control.addEventListener("change", () => rowEditorUpdateNamePreview(card)));
     rowEditorUpdateCard(card);
   });
   rowEditorUpdateSummary();

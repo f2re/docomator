@@ -38,13 +38,15 @@ function fontFamily(value: string | null | undefined): string | null {
 function addRule(lines: string[], token: string, declarations: readonly string[]): void {
   const filtered = declarations.filter(Boolean);
   if (filtered.length === 0) return;
-  lines.push(`[data-visual-style="${token}"]{${filtered.join(";")}}`);
+  // Source geometry must win over the generic interactive-target styles. The
+  // scope also prevents one draft's stylesheet from affecting unrelated UI.
+  lines.push(`#documentStructureResult .template-visual-editor [data-visual-style="${token}"]{${filtered.join(";")}}`);
 }
 
 function textRules(style: VisualTextStyle): string[] {
   const rules: string[] = [];
-  if (style.bold) rules.push("font-weight:700");
-  if (style.italic) rules.push("font-style:italic");
+  rules.push(style.bold ? "font-weight:700" : "font-weight:400");
+  rules.push(style.italic ? "font-style:italic" : "font-style:normal");
   const foreground = color(style.color);
   const background = color(style.backgroundColor);
   const family = fontFamily(style.fontFamily);
@@ -78,6 +80,7 @@ function paragraphRules(style: VisualParagraphStyle): string[] {
   const before = finite(style.spaceBeforePt, 0, 1000);
   const after = finite(style.spaceAfterPt, 0, 1000);
   const line = finite(style.lineHeightPt, 1, 1000);
+  const multiple = finite(style.lineHeightMultiple, 0.1, 20);
   const background = color(style.backgroundColor);
   if (left !== null) rules.push(`margin-left:${left}pt`);
   if (right !== null) rules.push(`margin-right:${right}pt`);
@@ -85,13 +88,15 @@ function paragraphRules(style: VisualParagraphStyle): string[] {
   else if (hanging !== null) rules.push(`text-indent:-${hanging}pt`);
   if (before !== null) rules.push(`margin-top:${before}pt`);
   if (after !== null) rules.push(`margin-bottom:${after}pt`);
-  if (line !== null) rules.push(`line-height:${line}pt`);
+  if (multiple !== null) rules.push(`line-height:${multiple}`);
+  else if (line !== null) rules.push(style.lineHeightRule === "atLeast" ? `line-height:max(${line}pt, 1.2em)` : `line-height:${line}pt`);
   if (background) rules.push(`background-color:${background}`);
   return rules;
 }
 
 function borderRule(side: string, border: VisualBorderSide): string | null {
-  if (!border.style || border.style === "none" || border.style === "nil") return null;
+  if (!border.style) return null;
+  if (border.style === "none" || border.style === "nil") return `border-${side}:none`;
   const width = finite(border.widthPt, 0.25, 12) ?? 0.75;
   const borderColor = color(border.color) ?? "var(--border-strong)";
   const style = /double/iu.test(border.style)
@@ -114,8 +119,14 @@ function cellRules(style: VisualCellStyle): string[] {
   const rules = borderRules(style.borders);
   const background = color(style.backgroundColor);
   const width = finite(style.widthPt, 1, 5000);
+  const percent = finite(style.widthPercent, 0.1, 100);
   if (background) rules.push(`background-color:${background}`);
   if (width !== null) rules.push(`width:${width}pt`);
+  else if (percent !== null) rules.push(`width:${percent}%`);
+  for (const side of ["top", "right", "bottom", "left"] as const) {
+    const padding = finite(style.paddingPt?.[side], 0, 500);
+    if (padding !== null) rules.push(`padding-${side}:${padding}pt`);
+  }
   if (["top", "center", "bottom"].includes(style.verticalAlign ?? "")) {
     rules.push(`vertical-align:${style.verticalAlign === "center" ? "middle" : style.verticalAlign}`);
   }
@@ -151,12 +162,14 @@ export function buildTemplateVisualLayoutCss(report: DocumentVisualLayoutReport)
   if (report.docx) {
     const pageRules: string[] = [];
     const pageWidth = finite(report.docx.page.widthPt, 100, 2000);
+    const pageHeight = finite(report.docx.page.heightPt, 100, 3000);
     const margins = report.docx.page.margins;
     const top = finite(margins.topPt, 0, 500);
     const right = finite(margins.rightPt, 0, 500);
     const bottom = finite(margins.bottomPt, 0, 500);
     const left = finite(margins.leftPt, 0, 500);
     if (pageWidth !== null) pageRules.push(`--template-page-width:${pageWidth}pt`);
+    if (pageHeight !== null) pageRules.push(`--template-page-height:${pageHeight}pt`);
     if (top !== null) pageRules.push(`--template-page-top:${top}pt`);
     if (right !== null) pageRules.push(`--template-page-right:${right}pt`);
     if (bottom !== null) pageRules.push(`--template-page-bottom:${bottom}pt`);
@@ -178,6 +191,15 @@ export function buildTemplateVisualLayoutCss(report: DocumentVisualLayoutReport)
     });
 
     report.docx.tables.forEach((table, tableOrdinal) => {
+      const tableRules: string[] = [];
+      const width = finite(table.widthPt, 1, 5000);
+      const percent = finite(table.widthPercent, 0.1, 100);
+      if (width !== null) tableRules.push(`width:${width}pt`);
+      else if (percent !== null) tableRules.push(`width:${percent}%`);
+      if (table.alignment === "center") tableRules.push("margin-left:auto", "margin-right:auto");
+      else if (table.alignment === "right") tableRules.push("margin-left:auto", "margin-right:0");
+      else tableRules.push("margin-left:0", "margin-right:auto");
+      addRule(lines, `docx-t-${tableOrdinal}`, tableRules);
       table.columnWidthsPt.forEach((width, columnIndex) => {
         const bounded = finite(width, 1, 5000);
         addRule(
@@ -202,7 +224,10 @@ export function buildTemplateVisualLayoutCss(report: DocumentVisualLayoutReport)
         const width = finite(column.widthChars, 0, 255);
         const rules: string[] = [];
         if (width !== null) {
-          const px = Math.max(48, Math.min(420, Math.round(width * 7 + 12)));
+          // OOXML width includes its padding. Use a stable 7px maximum digit
+          // width (Calibri 11 at 96dpi); actual fonts remain a projection limit.
+          // UI touch-target bounds must never widen narrow source columns.
+          const px = Math.floor(((256 * width + Math.floor(128 / 7)) / 256) * 7);
           rules.push(`width:${px}px`);
         }
         if (column.hidden) rules.push("visibility:collapse");
@@ -210,7 +235,7 @@ export function buildTemplateVisualLayoutCss(report: DocumentVisualLayoutReport)
       });
       sheet.rows.forEach((row) => {
         const rules: string[] = [];
-        const height = finite(row.heightPt, 8, 500);
+        const height = finite(row.heightPt, 0, 500);
         if (height !== null) rules.push(`height:${height}pt`);
         if (row.hidden) rules.push("display:none");
         addRule(lines, `xlsx-s-${sheetIndex}-row-${row.row}`, rules);

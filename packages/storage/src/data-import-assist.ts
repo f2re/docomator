@@ -528,23 +528,8 @@ export class AssistedDataImportRegistry {
             )
           );
         }
-        if (
-          preparedMappings.some(
-            (mapping) => mapping.propertyKey === definition?.key
-          )
-        ) {
-          const message = `Поле «${part.label}» уже сопоставлено с другой колонкой. Отключите ручное сопоставление либо разделение ФИО.`;
-          throw new DataImportValidationError(
-            message,
-            mappingIssue(
-              "mapping_duplicate_target",
-              message,
-              "Оставьте одно сопоставление для этого поля либо отключите разделение ФИО.",
-              input.displayNameColumn,
-              definition.key
-            )
-          );
-        }
+        // Explicit columns and the derived FIO part share the ordinary per-row
+        // coalescing policy: blanks/equal values are safe, conflicts stay visible.
         preparedMappings.push({
           column: input.displayNameColumn,
           propertyKey: definition.key,

@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 
-import { DocumentPreflightRegistry } from "@docomator/storage";
+import { DocumentPreflightRegistry, toJsonValue, type ValidateDocumentFieldValue } from "@docomator/storage";
+import { normalizeScalarValueForRendering, PersonNameDeclensionError, TemplateCompilerError } from "@docomator/template-compiler";
 
 import { correlationId } from "./request-context.js";
 
@@ -22,6 +23,20 @@ const idSchema = {
 function responseEnvelope<T>(request: FastifyRequest, data: T) {
   return { data, correlationId: correlationId(request) };
 }
+
+export const validateDocumentFieldValue: ValidateDocumentFieldValue = (field, value) => {
+  try {
+    normalizeScalarValueForRendering(field.valueType, value, field.formatter);
+    return null;
+  } catch (error) {
+    if (!(error instanceof TemplateCompilerError)) throw error;
+    return {
+      code: error.code,
+      message: error.userMessage,
+      ...(error instanceof PersonNameDeclensionError ? { details: toJsonValue(error.details) } : {})
+    };
+  }
+};
 
 export function registerDocumentPreflightRoutes(
   app: FastifyInstance,
@@ -52,7 +67,8 @@ export function registerDocumentPreflightRoutes(
       const result = registry.inspect(
         request.params.spaceId,
         request.body.activeReleaseId,
-        request.body.snapshotId
+        request.body.snapshotId,
+        validateDocumentFieldValue
       );
       reply.header("cache-control", "no-store");
       return responseEnvelope(request, result);

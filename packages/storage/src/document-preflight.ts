@@ -7,14 +7,26 @@ import type {
   DocumentGenerationMode,
   DocumentGenerationValueType
 } from "./document-generation.js";
-import { resolveDocumentMemberValues } from "./document-values.js";
-import { parseJson } from "./json.js";
+import { documentValueMissing, resolveDocumentMemberValues } from "./document-values.js";
+import { parseJson, toJsonValue, type JsonValue } from "./json.js";
 import { repeatContractFormat } from "./repeat-contract.js";
 
 export interface DocumentPreflightMissingField {
   key: string;
   label: string;
 }
+
+export interface DocumentPreflightValueError {
+  code: string;
+  message: string;
+  details?: JsonValue;
+}
+
+export interface DocumentPreflightInvalidField extends DocumentPreflightMissingField, DocumentPreflightValueError {
+  rawValue: JsonValue;
+}
+
+export type ValidateDocumentFieldValue = (field: DocumentGenerationField, value: unknown) => DocumentPreflightValueError | null;
 
 export interface DocumentPreflightMember {
   entityId: string;
@@ -23,6 +35,7 @@ export interface DocumentPreflightMember {
   availableCount: number;
   fieldCount: number;
   missingRequired: DocumentPreflightMissingField[];
+  invalidValues: DocumentPreflightInvalidField[];
   ready: boolean;
 }
 
@@ -39,6 +52,7 @@ export interface DocumentGenerationPreflight {
   readyMemberCount: number;
   missingMemberCount: number;
   missingValueCount: number;
+  invalidValueCount: number;
   canStart: boolean;
   startWouldBePartial: boolean;
   members: DocumentPreflightMember[];
@@ -204,7 +218,8 @@ export class DocumentPreflightRegistry {
   inspect(
     spaceIdentityValue: string,
     activeReleaseIdValue: string,
-    snapshotIdValue: string
+    snapshotIdValue: string,
+    validateFieldValue?: ValidateDocumentFieldValue
   ): DocumentGenerationPreflight {
     const spaceIdentity = requiredText(spaceIdentityValue, "spaceId", 160);
     const activeReleaseId = requiredText(
@@ -287,6 +302,15 @@ export class DocumentPreflightRegistry {
       };
       const memberResults: DocumentPreflightMember[] = members.map((member) => {
         const resolved = resolveDocumentMemberValues(fields, member, context);
+        const invalidValues: DocumentPreflightInvalidField[] = [];
+        if (validateFieldValue) {
+          fields.forEach((field, index) => {
+            const value = resolved.values[index];
+            if (documentValueMissing(value)) return;
+            const error = validateFieldValue(field, value);
+            if (error) invalidValues.push({ key: field.key, label: field.label, rawValue: toJsonValue(value), ...error });
+          });
+        }
         return {
           entityId: member.entityId,
           position: member.position,
@@ -297,7 +321,8 @@ export class DocumentPreflightRegistry {
             key: field.key,
             label: field.label
           })),
-          ready: resolved.missingRequired.length === 0
+          invalidValues,
+          ready: resolved.missingRequired.length === 0 && invalidValues.length === 0
         };
       });
       const readyMemberCount = memberResults.filter((member) => member.ready).length;
@@ -324,6 +349,7 @@ export class DocumentPreflightRegistry {
         readyMemberCount,
         missingMemberCount,
         missingValueCount,
+        invalidValueCount: memberResults.reduce((total, member) => total + member.invalidValues.length, 0),
         canStart,
         startWouldBePartial:
           targetMode === "one_per_member" && missingMemberCount > 0,

@@ -649,6 +649,8 @@ function handleGenerationSpaceChanged(event) {
     generationEntities = [];
     generationJobs = [];
     generationAutoOpenJobId = null;
+    if (typeof invalidateGenerationPreflightContext === "function") invalidateGenerationPreflightContext();
+    if (typeof invalidateGenerationRetryContext === "function") invalidateGenerationRetryContext();
     clearGenerationPolling();
     for (const id of ["documentGenerationContent", "documentGenerationStatus", "documentGenerationHistory"]) {
       const holder = document.getElementById(id);

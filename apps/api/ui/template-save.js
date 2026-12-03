@@ -3,6 +3,9 @@
 let configuredTemplateSave = null;
 
 function configuredTemplateSample(field, definitions) {
+  if (field.formatter?.kind === "person-name.ru") {
+    return structureNameExample(field.formatter.pattern, field.formatter.sourceOrder, field.formatter).source;
+  }
   const definition = definitions.find((item) => item.key === field.key);
   const choices = definition?.validation?.enum;
   if (field.valueType === "enum" && Array.isArray(choices) && choices.length) return choices[0];
@@ -10,7 +13,7 @@ function configuredTemplateSample(field, definitions) {
   if (field.valueType === "number" || field.valueType === "integer") return 1;
   if (field.valueType === "date") return "2026-01-15";
   if (field.valueType === "date-time") return "2026-01-15T09:00:00.000Z";
-  return field.formatter?.kind === "person-name.ru" || /фио|фамил|name/iu.test(`${field.label} ${field.key}`)
+  return /фио|фамил|name/iu.test(`${field.label} ${field.key}`)
     ? "Иванов Иван Иванович" : "Пример";
 }
 

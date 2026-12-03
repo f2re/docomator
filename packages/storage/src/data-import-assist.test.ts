@@ -83,6 +83,37 @@ function studentImport(rows: Array<Record<string, string>>): AssistedExecuteData
   };
 }
 
+test("FIO split and explicit name columns reuse equal values and report contradictory cells per row", () => {
+  const fixture = createMigratedTestStore();
+  try {
+    const spaces = new SpaceRegistry(fixture.store);
+    const imports = new AssistedDataImportRegistry(fixture.store, { spaces });
+    const space = spaces.createSpace({ key: "name-parts", name: "Части ФИО" }, context("space"));
+    const input: AssistedExecuteDataImportInput = {
+      fileName: "people.xlsx", fileFormat: "xlsx", sourceSha256: "a".repeat(64),
+      headers: ["Код", "ФИО", "Фамилия"], identityColumn: "Код", displayNameColumn: "ФИО",
+      personName: { split: true, normalizeCase: true },
+      rows: [
+        { "Код": "001", "ФИО": "Иванов Иван", "Фамилия": "Иванов" },
+        { "Код": "002", "ФИО": "Петров Пётр", "Фамилия": "" },
+        { "Код": "003", "ФИО": "Сидоров Сидор", "Фамилия": "Иванов" }
+      ],
+      mappings: [{ column: "Фамилия", label: "Фамилия", createIfMissing: true, valueType: "string" }]
+    };
+    const result = imports.execute(space.id, input, context("import"));
+    assert.equal(result.createdCount, 2);
+    assert.equal(result.failedCount, 1);
+    assert.equal(result.errors[0]?.code, "conflicting_property_value");
+    assert.equal(result.errors[0]?.rowNumber, 4);
+    assert.equal(result.errors[0]?.column, "ФИО");
+    const knowledge = new SpaceScopedKnowledgeRegistry(fixture.store, space.id, { spaces });
+    assert.equal(knowledge.listPropertyDefinitions().filter((definition) => definition.label === "Фамилия").length, 1);
+    const again = imports.execute(space.id, input, context("again"));
+    assert.equal(again.unchangedCount, 2);
+    assert.equal(again.propertyValueCount, 0);
+  } finally { fixture.cleanup(); }
+});
+
 test("assisted import plans without writes and creates typed fields, aliases and an expandable list", () => {
   const fixture = createMigratedTestStore();
   try {

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { dataImportOperationIssue, type DataImportOperationErrorCode, type DataImportOperationIssue } from "@docomator/storage";
+import { OoxmlPackageError } from "@docomator/template-compiler";
 
 import { CsvImportParseError, parseCsvImportRows, type ParsedCsvImportRow } from "./csv-import-parser.js";
 import { XlsxImportParseError, parseXlsxImportRows, type ParsedXlsxImportRow } from "./xlsx-import-parser.js";
@@ -74,12 +75,20 @@ function normalizeCell(value: string): string {
 }
 
 function uniqueHeaders(values: readonly string[]): string[] {
-  const used = new Map<string, number>();
-  return values.map((value, index) => {
-    const base = normalizeCell(value) || `Колонка ${index + 1}`;
-    const count = (used.get(base) ?? 0) + 1;
-    used.set(base, count);
-    return count === 1 ? base : `${base} #${count}`;
+  const bases = values.map((value, index) => normalizeCell(value) || `Колонка ${index + 1}`);
+  // Reserve literal source names before assigning suffixes. Otherwise a real
+  // «Код #2» column can overwrite the generated name of a second «Код» column.
+  const reserved = new Set(bases);
+  const used = new Set<string>();
+  return bases.map((base) => {
+    let header = base;
+    let suffix = 2;
+    while (used.has(header)) {
+      header = `${base} #${suffix++}`;
+      while (reserved.has(header)) header = `${base} #${suffix++}`;
+    }
+    used.add(header);
+    return header;
   });
 }
 
@@ -100,6 +109,55 @@ export function createImportPreviewToken(input: {
       })
     )
     .digest("hex");
+}
+
+export interface DataImportCellCorrection {
+  rowNumber: number;
+  column: string;
+  value: string;
+}
+
+/** Corrections are a separate, explicit layer over the unchanged source preview. */
+export function applyDataImportCorrections(input: {
+  headers: readonly string[];
+  rows: readonly Record<string, string>[];
+  sourceRowNumbers?: readonly number[];
+  cellCorrections?: readonly DataImportCellCorrection[];
+}): Array<Record<string, string>> {
+  const rows: Array<Record<string, string>> = input.rows.map((row) => Object.assign(Object.create(null), row) as Record<string, string>);
+  const rowNumbers = input.sourceRowNumbers ?? rows.map((_row, index) => index + 2);
+  if (
+    rowNumbers.length !== rows.length ||
+    rowNumbers.some((number) => !Number.isSafeInteger(number) || number < 1 || number > 1_048_576) ||
+    new Set(rowNumbers).size !== rowNumbers.length
+  ) {
+    throw parseFailure("import_structure_invalid", "Номера строк исходной таблицы не совпадают с данными или повторяются.", "Повторно прочитайте исходную таблицу перед исправлением. Данные не были сохранены.");
+  }
+  const positions = new Map(rowNumbers.map((number, index) => [number, index]));
+  const seen = new Set<string>();
+  for (const correction of input.cellCorrections ?? []) {
+    const position = positions.get(correction.rowNumber);
+    const coordinate = JSON.stringify([correction.rowNumber, correction.column]);
+    if (
+      position === undefined || rows[position] === undefined ||
+      !input.headers.includes(correction.column) || seen.has(coordinate) ||
+      correction.value.length > MAX_CELL_CHARS || /\u0000/u.test(correction.value)
+    ) {
+      throw new DataImportParseError(dataImportOperationIssue({
+        code: "import_correction_invalid",
+        scope: "mapping",
+        blockingEffect: "mapping",
+        rowNumber: correction.rowNumber,
+        column: correction.column,
+        rawValue: correction.value,
+        message: "Исправление не соответствует ячейке исходной таблицы или задано несколько раз.",
+        suggestedAction: "Вернитесь к отмеченной ячейке и исправьте её значение. Исходная таблица и сопоставления сохранены."
+      }));
+    }
+    seen.add(coordinate);
+    rows[position][correction.column] = normalizeCell(correction.value);
+  }
+  return rows;
 }
 
 function buildTable(input: {
@@ -155,6 +213,9 @@ function buildTable(input: {
       dataRows.length
   );
   const warnings = [...input.warnings];
+  if (headers.some((header, index) => header !== (headerRow.cells[index] ?? ""))) {
+    warnings.push("Пустые и повторяющиеся заголовки получили разные названия. Все колонки сохранены отдельно.");
+  }
   if (headerRow.rowNumber > 1) {
     warnings.push(
       `Строка заголовков найдена в строке ${headerRow.rowNumber}; предыдущие пустые строки пропущены.`
@@ -263,6 +324,13 @@ export async function parseDataImportBuffer(input: {
     } catch (error) {
       if (error instanceof XlsxImportParseError) {
         throw parseFailure(error.code, error.message, error.suggestedAction);
+      }
+      if (error instanceof OoxmlPackageError) {
+        throw parseFailure(
+          "xlsx_structure_invalid",
+          "Не удалось прочитать книгу XLSX: файл повреждён, зашифрован или содержит недопустимую структуру.",
+          "Откройте книгу в Excel или LibreOffice, сохраните обычный XLSX и повторите проверку. Ранее выбранные сопоставления и данные сохранены."
+        );
       }
       throw error;
     }

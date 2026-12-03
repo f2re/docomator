@@ -15,9 +15,11 @@ import {
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import {
+  applyDataImportCorrections,
   createImportPreviewToken,
   DataImportParseError,
-  parseDataImportBuffer
+  parseDataImportBuffer,
+  type DataImportCellCorrection
 } from "./data-import-parser.js";
 import { correlationId, mutationContextFromRequest } from "./request-context.js";
 
@@ -47,6 +49,7 @@ interface ExecuteImportBody {
   headers: string[];
   rows: Array<Record<string, string>>;
   sourceRowNumbers?: number[];
+  cellCorrections?: DataImportCellCorrection[];
   identityCaseInsensitive?: boolean;
   personName?: {
     normalizeCase?: boolean;
@@ -90,6 +93,9 @@ function operationIssueFromError(error: unknown): {
   statusCode: number;
   issue: DataImportOperationIssue;
 } | null {
+  if (error instanceof DataImportParseError) {
+    return { statusCode: 400, issue: error.issue };
+  }
   if (error instanceof DataImportValidationError) {
     return {
       statusCode: 400,
@@ -225,7 +231,7 @@ function registryInput(body: ExecuteImportBody) {
     identityColumn: body.identityColumn,
     displayNameColumn: body.displayNameColumn,
     headers: body.headers,
-    rows: body.rows,
+    rows: applyDataImportCorrections(body),
     mappings: body.mappings,
     ...(body.sourceRowNumbers === undefined
       ? {}
@@ -328,6 +334,20 @@ const executeImportBodySchema = {
       minItems: 1,
       maxItems: 1_000,
       items: { type: "integer", minimum: 1, maximum: 1_048_576 }
+    },
+    cellCorrections: {
+      type: "array",
+      maxItems: 1_000,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["rowNumber", "column", "value"],
+        properties: {
+          rowNumber: { type: "integer", minimum: 1, maximum: 1_048_576 },
+          column: { type: "string", minLength: 1, maxLength: 300 },
+          value: { type: "string", maxLength: 20_000 }
+        }
+      }
     },
     identityCaseInsensitive: { type: "boolean" },
     personName: {

@@ -164,7 +164,7 @@ test("ошибка запуска сохраняет проверенный со
   await page.locator("#generationSubmit").click();
 
   await expect(page.locator("#documentGenerationStatus")).toContainText(
-    "Запуск не выполнен"
+    "Запуск не подтверждён"
   );
   await expect(page.locator("#generationFormMessage")).toContainText(
     "Подготовленный состав сохранён"

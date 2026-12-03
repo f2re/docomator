@@ -140,18 +140,28 @@ test("API safely updates, remaps and removes fields of a repeat row", async () =
     assert.equal(nameResponse.statusCode, 201, nameResponse.body);
     const nameField = nameResponse.json().data.field as { id: string };
 
-    const conflict = await app.inject({
+    const repeatedSource = await app.inject({
       method: "PUT",
       url: `/api/v1/spaces/${DEFAULT_SPACE_ID}/template-drafts/${draft.id}/fields/${nameField.id}`,
       headers: { "content-type": "application/json" },
       payload: {
         key: "subject.position",
-        label: "Дубликат",
+        label: "Номер повторно",
         valueType: "integer",
         required: false
       }
     });
-    assert.equal(conflict.statusCode, 409, conflict.body);
+    assert.equal(repeatedSource.statusCode, 200, repeatedSource.body);
+    assert.equal(repeatedSource.json().data.field.id, nameField.id);
+    assert.equal(repeatedSource.json().data.field.key, "subject.position");
+    assert.equal(repeatedSource.json().data.field.elementId, nameCell.id);
+    assert.notEqual(repeatedSource.json().data.field.id, numberField.id);
+    const repeatedDraft = await app.inject({ method: "GET", url: `/api/v1/spaces/${DEFAULT_SPACE_ID}/template-drafts/${draft.id}` });
+    assert.equal(repeatedDraft.statusCode, 200, repeatedDraft.body);
+    const originalPlacement = repeatedDraft.json().data.fields.find((field: { id: string }) => field.id === numberField.id);
+    assert.equal(originalPlacement.key, repeatedSource.json().data.field.key);
+    assert.deepEqual(originalPlacement.formatter, numberResponse.json().data.field.formatter);
+    assert.equal(originalPlacement.elementId, numberCell.id);
 
     const update = await app.inject({
       method: "PUT",

@@ -294,3 +294,213 @@ test('late snapshot creation cannot display a foreign-space plan', async () => {
   await pending;
   assert.equal(state.lastPlan, null);
 });
+
+async function preparedGeneration(api) {
+  const result = await generation(api);
+  const { ctx } = result;
+  const nodes = new Map();
+  const node = (selector) => {
+    if (!nodes.has(selector)) nodes.set(selector, {
+      innerHTML: '', textContent: '', className: '', value: '', disabled: false, hidden: false,
+      classList: { contains: () => false },
+      addEventListener() {}, remove() {},
+      replaceChildren() { this.innerHTML = ''; },
+      insertAdjacentHTML(_where, value) { this.innerHTML += value; },
+      querySelector: node
+    });
+    return nodes.get(selector);
+  };
+  ctx.document.querySelector = node;
+  ctx.document.getElementById = (id) => node(`#${id}`);
+  const preflight = await fs.readFile(`${root}/apps/api/ui/document-generation-preflight.js`, 'utf8');
+  const invalidate = preflight.slice(preflight.indexOf('function invalidatePreparedGeneration('), preflight.indexOf('const generationUxBaseRenderWorkspace'));
+  new vm.Script(preflight.slice(0, preflight.indexOf('function generationUxIcon(')) + '\n' + invalidate).runInContext(ctx);
+  const retry = await fs.readFile(`${root}/apps/api/ui/document-generation-retry.js`, 'utf8');
+  new vm.Script(retry.slice(0, retry.indexOf('const baseRenderGenerationJobWithRetry'))).runInContext(ctx);
+  vm.runInContext(`
+    generationContextSpaceId = 'A';
+    generationViewVisible = () => false;
+    selectedGenerationTemplate = () => ({ id: 'release' });
+    generationSourcePayload = () => ({ kind: 'selected', entityIds: ['member'] });
+    currentGenerationMode = () => 'one_per_member';
+    updateGenerationEstimate = () => {};
+    globalThis.renderedPreflights = [];
+    globalThis.polledJobs = [];
+    globalThis.correctionResets = 0;
+    generationInvalidateCorrections = () => { globalThis.correctionResets += 1; };
+    renderGenerationPreflight = value => { globalThis.renderedPreflights.push(value); };
+    pollGenerationJob = async id => { globalThis.polledJobs.push(id); };
+    let generationTestKey = 0;
+    newGenerationKey = () => 'test-generation-' + (++generationTestKey);
+  `, ctx);
+  return {
+    ...result, node,
+    setPrepared(spaceId = 'A', snapshotId = 'snapshot') {
+      ctx.testPrepared = { spaceId, snapshotId, activeReleaseId: 'release', idempotencyKey: `launch-${spaceId}-${snapshotId}`, preflight: null };
+      vm.runInContext('generationPreparedRun = testPrepared;', ctx);
+    },
+    async changeSpace(spaceId) {
+      await ctx.selectSpace(spaceId);
+      ctx.handleGenerationSpaceChanged({ detail: { spaceId } });
+    }
+  };
+}
+
+test('late preflight cannot expose the old space or overwrite a newer run', async () => {
+  const held = deferred();
+  const harness = await preparedGeneration(async (url) => url.endsWith('/preflight') ? held.promise : { data: [] });
+  const { ctx, setPrepared, changeSpace } = harness;
+  setPrepared('A', 'old');
+  const pending = ctx.inspectPreparedGeneration();
+  await changeSpace('B');
+  setPrepared('B', 'current');
+  held.resolve({ data: { spaceId: 'A', members: [{ displayName: 'Private name in A' }] } });
+  assert.equal(await pending, null);
+  assert.equal(ctx.renderedPreflights.length, 0);
+  assert.equal(vm.runInContext('generationPreparedRun.spaceId', ctx), 'B');
+  assert.equal(ctx.correctionResets, 1);
+});
+
+test('returning A to B to A does not revive an old preflight response', async () => {
+  const held = deferred();
+  const { ctx, setPrepared, changeSpace } = await preparedGeneration(async (url) => url.endsWith('/preflight') ? held.promise : { data: [] });
+  setPrepared();
+  const pending = ctx.inspectPreparedGeneration();
+  await changeSpace('B');
+  await changeSpace('A');
+  setPrepared('A', 'new');
+  held.resolve({ data: { snapshotId: 'old' } });
+  assert.equal(await pending, null);
+  assert.equal(ctx.renderedPreflights.length, 0);
+  assert.equal(vm.runInContext('generationPreparedRun.snapshotId', ctx), 'new');
+});
+
+test('newest preflight wins even when two reads target the same prepared run', async () => {
+  const held = deferred();
+  let calls = 0;
+  const { ctx, setPrepared } = await preparedGeneration(async () => ++calls === 1 ? held.promise : { data: { marker: 'new' } });
+  setPrepared();
+  const pending = ctx.inspectPreparedGeneration();
+  await ctx.inspectPreparedGeneration();
+  held.resolve({ data: { marker: 'old' } });
+  await pending;
+  assert.equal(ctx.renderedPreflights.length, 1);
+  assert.equal(ctx.renderedPreflights[0].marker, 'new');
+  assert.equal(vm.runInContext('generationPreparedRun.preflight.marker', ctx), 'new');
+});
+
+test('a snapshot accepted after changing space cannot launch or render a foreign job', async () => {
+  const held = deferred();
+  const writes = [];
+  const { ctx, changeSpace } = await preparedGeneration(async (url, options) => {
+    if (options?.method === 'POST') { writes.push(url); return held.promise; }
+    return { data: [] };
+  });
+  const pending = ctx.prepareGenerationWithPreflight({ preventDefault() {}, stopImmediatePropagation() {} });
+  await changeSpace('B');
+  held.resolve({ data: { snapshot: { id: 'accepted-in-A' } } });
+  await pending;
+  assert.deepEqual(writes, ['/api/v1/spaces/A/audience-snapshots']);
+  assert.equal(vm.runInContext('generationPreparedRun', ctx), null);
+  assert.equal(vm.runInContext('generationBusy', ctx), false);
+  assert.equal(ctx.renderedPreflights.length, 0);
+  assert.equal(ctx.polledJobs.length, 0);
+});
+
+test('changing dependent inputs invalidates an in-flight preparation in the same space', async () => {
+  const held = deferred();
+  const writes = [];
+  const { ctx, node } = await preparedGeneration(async (url, options) => {
+    if (options?.method === 'POST') writes.push(url);
+    return held.promise;
+  });
+  const pending = ctx.prepareGenerationWithPreflight({ preventDefault() {}, stopImmediatePropagation() {} });
+  ctx.invalidatePreparedGeneration();
+  held.resolve({ data: { snapshot: { id: 'old-inputs' } } });
+  await pending;
+  assert.deepEqual(writes, ['/api/v1/spaces/A/audience-snapshots']);
+  assert.equal(vm.runInContext('generationPreparedRun', ctx), null);
+  assert.equal(node('#generationSubmit').disabled, false);
+  assert.equal(ctx.renderedPreflights.length, 0);
+});
+
+test('an old launch completion cannot clear the next space operation or poll its result', async () => {
+  const old = deferred(), current = deferred();
+  const { ctx, setPrepared, changeSpace } = await preparedGeneration(async (url, options) => {
+    if (options?.method === 'POST' && url.endsWith('/document-jobs')) return url.includes('/A/') ? old.promise : current.promise;
+    return { data: [] };
+  });
+  setPrepared('A', 'old');
+  const first = ctx.startPreparedGeneration();
+  await changeSpace('B');
+  setPrepared('B', 'current');
+  const second = ctx.startPreparedGeneration();
+  old.resolve({ data: { job: { id: 'job-A', expectedCount: 1 } } });
+  await first;
+  assert.equal(vm.runInContext('generationBusy', ctx), true);
+  assert.equal(ctx.polledJobs.length, 0);
+  current.resolve({ data: { job: { id: 'job-B', expectedCount: 1 } } });
+  await second;
+  assert.deepEqual([...ctx.polledJobs], ['job-B']);
+  assert.equal(vm.runInContext('generationBusy', ctx), false);
+});
+
+test('failed refresh preserves unsaved correction controls and prepared composition', async () => {
+  const { ctx, node, setPrepared } = await preparedGeneration(async () => { throw { message: 'temporary failure' }; });
+  setPrepared();
+  node('#documentGenerationStatus').innerHTML = '<input value="unsaved correction" />';
+  await ctx.refreshPreparedGenerationPreflight();
+  assert.match(node('#documentGenerationStatus').innerHTML, /unsaved correction/u);
+  assert.match(node('#documentGenerationStatus').innerHTML, /generationPreflightRefreshRetry/u);
+  assert.equal(vm.runInContext('generationPreparedRun.snapshotId', ctx), 'snapshot');
+  assert.equal(vm.runInContext('generationBusy', ctx), false);
+});
+
+test('failed-only retry reuses its key after a lost response and isolates source jobs and spaces', async () => {
+  const accepted = new Map();
+  const attempts = [];
+  const { ctx, changeSpace } = await preparedGeneration(async (url, options) => {
+    if (!url.endsWith('/retry-failed')) return { data: [] };
+    const { idempotencyKey } = JSON.parse(options.body);
+    attempts.push({ url, idempotencyKey });
+    if (!accepted.has(idempotencyKey)) {
+      accepted.set(idempotencyKey, `retry-${accepted.size + 1}`);
+      throw { message: 'reply lost after commit' };
+    }
+    return { data: { job: { id: accepted.get(idempotencyKey) }, retriedUnitCount: 1 } };
+  });
+  const original = { spaceId: 'A', id: 'original' };
+  await ctx.retryFailedGeneration(original);
+  await ctx.retryFailedGeneration(original);
+  assert.equal(accepted.size, 1, 'a lost acknowledgement must not duplicate the accepted retry');
+  assert.equal(attempts[0].idempotencyKey, attempts[1].idempotencyKey);
+  await ctx.retryFailedGeneration({ spaceId: 'A', id: 'another' });
+  await changeSpace('B');
+  await ctx.retryFailedGeneration({ spaceId: 'B', id: 'another' });
+  assert.notEqual(attempts[2].idempotencyKey, attempts[3].idempotencyKey);
+  const count = attempts.length;
+  await ctx.retryFailedGeneration(original);
+  assert.equal(attempts.length, count, 'an old-space button must not issue a request');
+  await changeSpace('A');
+  await ctx.retryFailedGeneration({ spaceId: 'A', id: 'another' });
+  assert.equal(attempts[2].idempotencyKey, attempts[4].idempotencyKey, 'a pending key survives leaving and returning to its space');
+});
+
+test('late retry response leaves the new space busy state and results untouched', async () => {
+  const old = deferred(), current = deferred();
+  const { ctx, changeSpace } = await preparedGeneration(async (url) => {
+    if (url.endsWith('/retry-failed')) return url.includes('/A/') ? old.promise : current.promise;
+    return { data: [] };
+  });
+  const first = ctx.retryFailedGeneration({ spaceId: 'A', id: 'original' });
+  await changeSpace('B');
+  const second = ctx.retryFailedGeneration({ spaceId: 'B', id: 'original' });
+  old.resolve({ data: { job: { id: 'retry-A' }, retriedUnitCount: 1 } });
+  await first;
+  assert.equal(vm.runInContext('generationRetryBusy', ctx), true);
+  assert.equal(ctx.polledJobs.length, 0);
+  current.resolve({ data: { job: { id: 'retry-B' }, retriedUnitCount: 1 } });
+  await second;
+  assert.equal(vm.runInContext('generationRetryBusy', ctx), false);
+  assert.deepEqual([...ctx.polledJobs], ['retry-B']);
+});
